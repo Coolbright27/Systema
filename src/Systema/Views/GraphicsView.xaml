@@ -60,7 +60,7 @@
                 <ctl:SettingsCard.Description>
                     <StackPanel>
                         <TextBlock Style="{StaticResource CardDescription}">
-                            Lets the GPU manage its own memory scheduling. On capable GPUs it can lower latency and
+                            Lets the GPU schedule its own work instead of Windows doing it on the processor. On capable GPUs it can lower latency and
                             smooth frame delivery; on some setups turning it off is more stable. Same toggle as
                             Windows Settings → Display → Graphics.
                         </TextBlock>
@@ -123,7 +123,7 @@
                         <TextBlock Text="Needs a full restart to take effect." Style="{StaticResource CardNoteWarn}"/>
                     </StackPanel>
                 </ctl:SettingsCard.Description>
-                <CheckBox Style="{StaticResource ToggleSwitch}"
+                <CheckBox Style="{StaticResource AutoPilotToggle}"
                           IsChecked="{Binding PriorityGraphicsScheduling, Mode=TwoWay}"/>
             </ctl:SettingsCard>
 
@@ -133,7 +133,8 @@
                         <TextBlock Style="{StaticResource CardDescription}">
                             Pins the Windows system timer to 0.5 ms instead of letting it idle around 15.6 ms, so the
                             scheduler ticks more often. This can tighten frame pacing and steady out FPS in some games.
-                            It's off by default and changes nothing until you turn it on.
+                            It's off by default. With Auto Pilot on, desktop PCs get it turned on (not laptops, because
+                            it costs battery).
                             <LineBreak/><Run FontWeight="SemiBold">Needs a restart to take effect system-wide.</Run>
                         </TextBlock>
                         <TextBlock Style="{StaticResource CardNoteWarn}"
@@ -152,7 +153,7 @@
                                    Visibility="{Binding ForceTimerResolution, Converter={StaticResource BoolToVis}}"/>
                     </StackPanel>
                 </ctl:SettingsCard.Description>
-                <CheckBox Style="{StaticResource ToggleSwitch}"
+                <CheckBox Style="{StaticResource AutoPilotToggle}"
                           IsChecked="{Binding ForceTimerResolution, Mode=TwoWay}"/>
             </ctl:SettingsCard>
 

@@ -25,6 +25,8 @@ public class AdvancedTimingTests
     [InlineData(3, "percent", "3%")]
     [InlineData(1, "apps", "1 app")]
     [InlineData(3, "apps", "3 apps")]
+    [InlineData(32, "speed", "32 KB/s")]
+    [InlineData(512, "speed", "512 KB/s")]
     public void PickerValues_ReadInWords(int value, string unit, string expected) =>
         Assert.Equal(expected, UnitLabels.Format(value, unit));
 
@@ -73,6 +75,49 @@ public class AdvancedTimingTests
         Assert.DoesNotContain("under Wake Timing", page);
     }
 
+    // 0.7.377: how much internet use keeps a busy app awake. The amount only shows while
+    // "Internet usage wakes apps" is on, and both only while "Keep busy apps awake" is on.
+    [Theory]
+    //          keep busy  internet → switch shown  amount shown
+    [InlineData(true,      true,       true,        true)]
+    [InlineData(true,      false,      true,        false)]
+    [InlineData(false,     true,       false,       false)]
+    [InlineData(false,     false,      false,       false)]
+    public void BusyApps_ShowOnlyWhileTheirSwitchesAreOn(bool keepBusyAwake, bool internetWakes, bool switchShown, bool amountShown)
+    {
+        PageRender.OnSta(() =>
+        {
+            PageRender.UseTheme();
+            var m = FakeEngine.Sample();
+            m.SkipBusyMinimizedApps  = keepBusyAwake;
+            m.InternetUsageWakesApps = internetWakes;
+            var page = new TaskSleepView { DataContext = m };
+            PageRender.Host(page);
+            var card = PageRender.Card(page, "Advanced timing & caps");
+
+            bool Shown(string text) => PageRender.Tree(card).OfType<TextBlock>().Any(t =>
+                t.Text == text && t.Visibility == System.Windows.Visibility.Visible &&
+                PageRender.Ancestors(t).OfType<System.Windows.UIElement>().All(a => a.Visibility == System.Windows.Visibility.Visible));
+
+            Assert.Equal(switchShown, Shown("Internet usage wakes apps"));
+            Assert.Equal(switchShown, Shown("Busy apps"));
+            Assert.Equal(amountShown, Shown("Wake apps using at least"));
+            Assert.Equal(amountShown, Shown("512 KB/s"));
+        });
+    }
+
+    [Fact]
+    public void BusyApps_OffersTheFourAmounts()
+    {
+        string s = Section();
+        Assert.Contains("Header=\"Internet usage wakes apps\"", s);   // Ctrl+K search title
+        Assert.Contains("ItemsSource=\"{Binding InternetUsageWakeOptions}\"", s);
+        Assert.Contains("SelectedItem=\"{Binding InternetUsageWakeKBps, Mode=TwoWay}\"", s);
+        Assert.Contains("Style=\"{StaticResource SpeedPicker}\"", s);
+        Assert.Equal(new[] { 32, 64, 128, 512 }, new Systema.Tests.FakeEngine().InternetUsageWakeOptions);
+        Assert.Equal(Systema.Core.BusyAppRules.WakeAtPresetsKBps, new Systema.Tests.FakeEngine().InternetUsageWakeOptions);
+    }
+
     [Fact]
     public void Section_LoadsAndShowsValuesInWords()
     {
@@ -85,11 +130,12 @@ public class AdvancedTimingTests
             var texts = PageRender.Texts(card);
 
             // Selected values, as the closed pickers show them
-            foreach (var shown in new[] { "1%", "3%", "3 apps", "5 minutes", "5 seconds", "2 minutes", "30 minutes", "1 hour" })
+            foreach (var shown in new[] { "1%", "3%", "3 apps", "5 minutes", "5 seconds", "2 minutes", "30 minutes", "1 hour", "512 KB/s" })
                 Assert.Contains(shown, texts);
             Assert.Contains("Always on", texts);
             Assert.Contains("Minimized and hidden apps", texts);
-            Assert.True(PageRender.Tree(card).OfType<ComboBox>().Count() >= 10);
+            Assert.Contains("Busy apps", texts);
+            Assert.True(PageRender.Tree(card).OfType<ComboBox>().Count() >= 11);
 
             if (PageRender.PreviewDir is not { } dir) return;
             foreach (var (palette, file) in new[] { ("Palette.Dark.xaml", "advanced-dark.png"), ("Palette.Light.xaml", "advanced-light.png") })

@@ -18,8 +18,8 @@
 // ════════════════════════════════════════════════════════════════════════════
 
 using System.Diagnostics;
-using System.Management;
 using System.Runtime.InteropServices;
+using Systema.Core;
 using Systema.Models;
 
 namespace Systema.Services;
@@ -100,6 +100,17 @@ public sealed partial class TaskSleepService
         new("Launch Boost active", SkipTag.Transient, c => IsLaunchBoosted(c.Proc.Id)),
 
         new("Security/AV critical", SkipTag.Permanent, c => IsSecurityCritical(c.Proc.ProcessName)),
+
+        // Systema never changes a game process: lowering a protected game's priority, efficiency
+        // mode or CPU is what anti-cheat reads as tampering (Fortnite, BeamNG and Roblox closed
+        // over it). A full-screen game minimises when you alt-tab, which made it look like any
+        // other hidden app to the rules below.
+        new("Game or anti-cheat", SkipTag.Permanent, c => IsGameProcess(c.Proc)),
+
+        // "Raise game priority" (Game Boost) raised this as the game. Napping it would undo exactly
+        // that (Idle priority, efficiency mode, a CPU cap) the moment you alt-tab, and the check
+        // above only knows a game by its name or its library folder.
+        new("Raised by Game Boost", SkipTag.Permanent, c => BoostedGameRegistry.IsRaisedGame(c.Proc.Id)),
 
         // Earned its place by re-raising its own priority six times in 90 s. See the
         // auto-whitelist logic in the engine.
@@ -328,6 +339,20 @@ public sealed partial class TaskSleepService
         return result;
     }
 
+    /// <summary>True for a game or anti-cheat, by name (Game Booster's list) or by how it was
+    /// installed: a game library folder or a Store game package, helpers included (Core/GameProcesses,
+    /// 0.7.397). Cached per PID: neither can change.</summary>
+    private bool IsGameProcess(Process proc)
+    {
+        var st = StateFor(proc.Id);
+        if (st.IsGameProcess is { } cached) return cached;
+
+        bool result = GameBoosterService.IsGameOrAntiCheatName(proc.ProcessName)
+                   || GameProcesses.IsGameInstall(CachedImagePath(proc.Id));
+        st.IsGameProcess = result;
+        return result;
+    }
+
     /// <summary>Full executable path for a PID via QueryFullProcessImageName, or null if it
     /// can't be read (access denied / exited). Systema runs elevated, so this succeeds for
     /// virtually all user-session processes.</summary>
@@ -350,33 +375,55 @@ public sealed partial class TaskSleepService
     /// Services should NEVER be throttled unless explicitly in the SystemProcessNames whitelist,
     /// because throttling a service mid-operation can leave it in a corrupted or inconsistent state
     /// (e.g., Windows Update COM registration failures).
-    /// This is a best-effort check using WMI — if WMI is unavailable or the check fails, returns false.
+    ///
+    /// This used to run a WMI query for every process on every tick (~46 ms each, ~90 processes a
+    /// tick). It now looks the PID up in one Service Control Manager snapshot shared by the whole
+    /// tick (<see cref="CurrentServicePids"/>), and logs each service process once instead of on
+    /// every tick. If the snapshot can't be read, returns false, as the WMI path did on failure.
     /// </summary>
     private bool IsSystemService(Process proc)
     {
-        try
+        if (!CurrentServicePids().TryGetValue(proc.Id, out string? name)) return false;
+
+        bool first;
+        lock (_servicePidsLock) first = _servicePidsLogged.Add(proc.Id);
+        if (first)
+            _log.Info("TaskSleepService",
+                $"Detected service '{name}' (PID {proc.Id}) — protecting from throttling");
+        return true;
+    }
+
+    // One snapshot serves a whole tick (and any tick within the next couple of seconds): services
+    // rarely start, and a service-account process is caught earlier by the Service account rule.
+    private const long ServicePidsMaxAgeMs = 2_000;
+    private readonly object _servicePidsLock = new();
+    private Dictionary<int, string> _servicePids = new();
+    private long _servicePidsReadAt = -ServicePidsMaxAgeMs;   // TickCount64 of the last read
+    private readonly HashSet<int> _servicePidsLogged = new();
+    private bool _servicePidsFailureLogged;
+
+    private Dictionary<int, string> CurrentServicePids()
+    {
+        lock (_servicePidsLock)
         {
-            // Query WMI for services matching this process ID
-            using var searcher = new ManagementObjectSearcher(
-                $"SELECT Name FROM Win32_Service WHERE ProcessId = {proc.Id}");
-            foreach (ManagementObject service in searcher.Get())
+            long now = Environment.TickCount64;
+            if (now - _servicePidsReadAt < ServicePidsMaxAgeMs) return _servicePids;
+            _servicePidsReadAt = now;
+
+            var fresh = ServiceProcessSnapshot.Read();
+            if (fresh == null)
             {
-                // If any service uses this PID, it's a service process
-                var name = service["Name"] as string;
-                if (!string.IsNullOrEmpty(name))
+                if (!_servicePidsFailureLogged)
                 {
-                    _log.Info("TaskSleepService",
-                        $"Detected service '{name}' (PID {proc.Id}) — protecting from throttling");
-                    return true;
+                    _servicePidsFailureLogged = true;
+                    _log.Warn("TaskSleepService", "Could not read the running services from Windows; the Windows service rule is skipped until it can");
                 }
+                return _servicePids;   // keep the last good one
             }
+
+            _servicePids = fresh;
+            _servicePidsLogged.IntersectWith(fresh.Keys);   // a reused PID is logged again for its new service
+            return _servicePids;
         }
-        catch (Exception ex)
-        {
-            // WMI failures are non-fatal — just log and return false.
-            // This prevents a WMI issue from breaking the monitor thread.
-            _log.Warn("TaskSleepService", $"IsSystemService WMI check failed for PID {proc.Id}: {ex.Message}");
-        }
-        return false;
     }
 }

@@ -43,8 +43,12 @@ public class NoTelemetryProTests
         var body = src[m..(m + 2000)];
 
         Assert.Contains("CaptureServiceDefault(name, current)", body);
-        Assert.Contains("ResolveRestoreStart(name)", body);
+        Assert.Contains("RestoreTelemetryService(name, key);", body);   // the captured value, by the rules
         Assert.DoesNotContain("disable ? 4 : 3", body);
+
+        int r = src.IndexOf("private static void RestoreTelemetryService(string name, RegistryKey key)", StringComparison.Ordinal);
+        Assert.True(r > 0);
+        Assert.Contains("ResolveRestoreStart(name)", src[r..(r + 1400)]);
     }
 
     // Intel services do not exist on AMD machines; the routine must skip rather than throw.
@@ -78,7 +82,9 @@ public class NoTelemetryProTests
         int m = src.IndexOf("private static IEnumerable<string> EffectiveExtraTelemetryServices", StringComparison.Ordinal);
         Assert.True(m > 0);
         var body = src[m..(m + 1200)];
-        Assert.Contains("StartsWith(\"SystemUsageReportSvc\"", body);
+        // One prefix, shared with the Service cleanup rules' "No Telemetry Pro keeps it off" check.
+        Assert.Contains("private const string UsageReportServicePrefix = \"SystemUsageReportSvc\";", src);
+        Assert.Contains("StartsWith(UsageReportServicePrefix, StringComparison.OrdinalIgnoreCase)", body);
 
         // ...and the expanded list is what actually gets used.
         int setter = src.IndexOf("private static void SetExtraTelemetryServices", StringComparison.Ordinal);
@@ -199,8 +205,15 @@ public class NoTelemetryProTests
         Assert.True(off > 0);
         var restore = src[off..(off + 1400)];
 
-        Assert.Contains("ResolveRestoreStart(svcName)", restore);
+        Assert.Contains("RestoreTelemetryService(svcName, key)", restore);
         Assert.DoesNotContain("GetDefaultStart(svcName)", restore);
+
+        // Each service is decided by Core/TelemetryServiceRestoreRules.cs: put back means the
+        // captured start type, else the documented default.
+        int r = src.IndexOf("private static void RestoreTelemetryService(string name, RegistryKey key)", StringComparison.Ordinal);
+        var one = src[r..(r + 1400)];
+        Assert.Contains("TelemetryServiceRestoreRules.Decide(", one);
+        Assert.Contains("ResolveRestoreStart(name)", one);
 
         // ...and the capture happens on the way in, or there is nothing to resolve.
         int on = src.IndexOf("DisableAllTelemetryServicesAsync", StringComparison.Ordinal);
@@ -237,9 +250,11 @@ public class NoTelemetryProTests
         // Written BEFORE the work, so a crash midway still leaves startup able to finish it.
         int m = svc.IndexOf("SetNoTelemetryProAsync(bool on)", StringComparison.Ordinal);
         Assert.True(m > 0);
-        var body = svc[m..(m + 900)];
+        var body = svc[m..(m + 1600)];
+        int wasOn  = body.IndexOf("wasOn = new SettingsService().NoTelemetryProEnabled;", StringComparison.Ordinal);
         int intent = body.IndexOf("NoTelemetryProEnabled = on", StringComparison.Ordinal);
-        int work   = body.IndexOf("SetTelemetryRegistry(off: true)", StringComparison.Ordinal);
+        int work   = body.IndexOf("ApplyTelemetryRegistry(wasOn)", StringComparison.Ordinal);
+        Assert.True(wasOn > 0 && intent > wasOn, "whether it was already on is read before the intent is written");
         Assert.True(intent > 0 && work > intent, "intent must be persisted before the work starts");
     }
 

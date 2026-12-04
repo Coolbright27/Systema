@@ -205,6 +205,9 @@ public sealed class FakeEngine
     public bool  TrayDeepSleepEnabled                 { get; set; } = true;
     public int[] TrayDeepWakeOptions                  { get; } = { 5, 10, 15, 20, 30, 60 };
     public int   TrayDeepSleepWakeIntervalMinutes     { get; set; } = 60;
+    public bool  InternetUsageWakesApps               { get; set; } = true;
+    public int[] InternetUsageWakeOptions             { get; } = { 32, 64, 128, 512 };
+    public int   InternetUsageWakeKBps                { get; set; } = 512;
 
     private static int Pid(string name) =>
         System.Diagnostics.Process.GetProcessesByName(name).FirstOrDefault()?.Id ?? Environment.ProcessId;

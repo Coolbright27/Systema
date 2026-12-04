@@ -61,7 +61,7 @@
                         <TextBlock Text="Restart your PC to apply." Style="{StaticResource CardNoteWarn}"/>
                     </StackPanel>
                 </ctl:SettingsCard.Description>
-                <CheckBox Style="{StaticResource ToggleSwitch}"
+                <CheckBox Style="{StaticResource AutoPilotToggle}"
                           IsChecked="{Binding BoostAudioScheduling, Mode=TwoWay}"/>
             </ctl:SettingsCard>
 

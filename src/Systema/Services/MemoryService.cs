@@ -10,6 +10,7 @@
 //   MemoryViewModel.cs    — displays RAM stats and calls GetMemoryInfo()
 // ════════════════════════════════════════════════════════════════════════════
 
+using System.IO;
 using System.Management;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
@@ -268,39 +269,75 @@ public class MemoryService
 
     // ── Pagefile ────────────────────────────────────────────────────────────────
 
+    private const string MemoryManagementKey = @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
+
+    /// <summary>The drive letter Windows is on ('C').</summary>
+    public static char SystemDriveLetter
+    {
+        get
+        {
+            string? sys = Environment.GetEnvironmentVariable("SystemDrive");
+            return !string.IsNullOrEmpty(sys) && char.IsLetter(sys[0]) ? char.ToUpperInvariant(sys[0]) : 'C';
+        }
+    }
+
     /// <summary>
-    /// Reads the configured pagefile sizes from the registry (fast, no WMI).
-    /// Returns isSystemManaged=true when sizes are 0/0 (Windows auto-sizing) or when
-    /// the registry key cannot be read.
+    /// Windows' whole page-file list (every drive) and its "manage every drive" switch, from the
+    /// registry (fast, no WMI). It used to read only the first line, so a page file on another
+    /// drive was mistaken for the C: one (Core/PagefileRules.cs).
     /// </summary>
-    public (int initialMb, int maximumMb, bool isSystemManaged) GetPagefileSettings()
+    internal (List<PagefileEntry> Entries, bool AutomaticForAllDrives) GetPagefileLayout()
     {
         try
         {
-            using var key = Registry.LocalMachine.OpenSubKey(
-                @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management");
-            if (key != null)
-            {
-                var pagingFiles = key.GetValue("PagingFiles") as string[];
-                if (pagingFiles != null && pagingFiles.Length > 0)
-                {
-                    // Format: "C:\pagefile.sys <initial> <max>"
-                    var parts = pagingFiles[0].Split(' ');
-                    if (parts.Length >= 3
-                        && int.TryParse(parts[1], out int initial)
-                        && int.TryParse(parts[2], out int max)
-                        && (initial > 0 || max > 0))
-                    {
-                        return (initial, max, false);
-                    }
-                }
-            }
+            using var key = Registry.LocalMachine.OpenSubKey(MemoryManagementKey);
+            var entries = PagefileList.Parse(key?.GetValue("PagingFiles") as string[]);
+            bool auto = key?.GetValue("AutomaticManagedPagefile") is int a && a == 1 || entries.Any(e => e.AnyDrive);
+            return (entries, auto);
         }
         catch (Exception ex)
         {
-            Log.Error("MemoryService", "GetPagefileSettings registry read failed", ex);
+            Log.Error("MemoryService", "GetPagefileLayout registry read failed", ex);
+            return (new List<PagefileEntry>(), true);
         }
-        return (0, 0, true); // system managed / unknown
+    }
+
+    /// <summary>
+    /// The system drive's page file: its fixed sizes, or isSystemManaged when Windows decides
+    /// there (or it has none, or the list can't be read).
+    /// </summary>
+    public (int initialMb, int maximumMb, bool isSystemManaged) GetPagefileSettings()
+    {
+        var (entries, auto) = GetPagefileLayout();
+        char sys = SystemDriveLetter;
+        var mine = entries.FirstOrDefault(e => !e.AnyDrive && !e.OnOtherDrive(sys));
+        if (auto || mine.Path == null || mine.SystemManaged) return (0, 0, true);
+        return (mine.InitialMb, mine.MaximumMb, false);
+    }
+
+    /// <summary>
+    /// Room for a page file on the system drive: its free space plus what its current page file
+    /// already takes, since that space comes back when the page file is replaced. The free-space
+    /// check used to leave that out, so it could refuse a size that would fit.
+    /// </summary>
+    public long GetPagefileRoomMb()
+    {
+        long current = 0;
+        try
+        {
+            var file = new FileInfo($@"{SystemDriveLetter}:\pagefile.sys");
+            if (file.Exists) current = file.Length / 1024 / 1024;
+        }
+        catch { /* unreadable: count nothing extra */ }
+        return GetSystemDriveFreeMb() + current;
+    }
+
+    /// <summary>What Core/PagefileRules.cs decides from, read now. Registry and disk reads only.</summary>
+    internal PagefileFacts GetPagefileFacts()
+    {
+        var (recommended, ramMb) = GetRecommendedPagefileWithRam();
+        var (entries, auto)      = GetPagefileLayout();
+        return new PagefileFacts(entries, auto, SystemDriveLetter, recommended, ramMb, GetPagefileRoomMb());
     }
 
     /// <summary>
@@ -356,9 +393,10 @@ public class MemoryService
     /// <summary>
     /// The fixed page file sizes the Memory page offers, largest first (alongside "Windows
     /// decides"). Every recommendation below is one of these, so Auto Pilot, the Home suggestion
-    /// and the dropdown always agree.
+    /// and the dropdown always agree. 64 GB is there to pick by hand (heavy workloads that run out
+    /// of commit) and is never recommended; ConfigurePagefileAsync refuses it when C: lacks room.
     /// </summary>
-    public static readonly int[] PagefileSizeOptionsMb = { 32768, 16384, 12288, 8192, 4096 };
+    public static readonly int[] PagefileSizeOptionsMb = { 65536, 32768, 16384, 12288, 8192, 4096 };
 
     /// <summary>
     /// True when a page file needs no change from Auto Pilot: a fixed size at least as big as the
@@ -507,12 +545,12 @@ public class MemoryService
         return (freed, $"Freed ~{freed:N0} MB from {trimmed} processes.");
     }
 
-    /// <summary>Returns available disk space on C: in MB.</summary>
+    /// <summary>Returns available disk space on the system drive (C:) in MB.</summary>
     public long GetSystemDriveFreeMb()
     {
         try
         {
-            var drive = new System.IO.DriveInfo("C");
+            var drive = new System.IO.DriveInfo(SystemDriveLetter.ToString());
             return drive.AvailableFreeSpace / 1024 / 1024;
         }
         catch { return 0; }
@@ -531,11 +569,13 @@ public class MemoryService
             {
                 Log.Info("MemoryService", $"ConfigurePagefile: {initialMb} MB / {maximumMb} MB");
 
-                // Check available disk space
-                long freeMb = GetSystemDriveFreeMb();
-                if (freeMb > 0 && freeMb < maximumMb + 2048)
+                // Check the room on the system drive. The current page file there counts as room:
+                // that space comes back when it's replaced.
+                char sys    = SystemDriveLetter;
+                long roomMb = GetPagefileRoomMb();
+                if (roomMb > 0 && roomMb < maximumMb + PagefileRules.HeadroomMb)
                     return TweakResult.Fail(
-                        $"Not enough space on C:. Need {maximumMb + 2048:N0} MB free, only {freeMb:N0} MB available.");
+                        $"Not enough space on {sys}:. Need {maximumMb + PagefileRules.HeadroomMb:N0} MB free, only {roomMb:N0} MB available.");
 
                 // Registry-only path. The earlier WMI approach
                 // (Win32_ComputerSystem.AutomaticManagedPagefile = false followed
@@ -557,11 +597,11 @@ public class MemoryService
                 //    Registry-backed twin of the WMI AutomaticManagedPagefile flag.
                 key.SetValue("AutomaticManagedPagefile", 0, RegistryValueKind.DWord);
 
-                // 2. Write the static size.
-                key.SetValue(
-                    "PagingFiles",
-                    new[] { $@"C:\pagefile.sys {initialMb} {maximumMb}" },
-                    RegistryValueKind.MultiString);
+                // 2. Write the static size on the system drive. Page files on other drives stay
+                //    (PagefileList.NewList): they were put there on purpose, and this used to drop them.
+                var existing  = PagefileList.Parse(key.GetValue("PagingFiles") as string[]);
+                var (lines, _) = PagefileList.NewList(existing, sys, initialMb, maximumMb);
+                key.SetValue("PagingFiles", lines.ToArray(), RegistryValueKind.MultiString);
 
                 Log.Info("MemoryService", $"Pagefile registry entry written: {initialMb}/{maximumMb} MB");
                 return TweakResult.Ok(
@@ -590,12 +630,13 @@ public class MemoryService
 
                 if (key != null)
                 {
-                    // Turn automatic management back on, and reset the size marker.
-                    key.SetValue("AutomaticManagedPagefile", 1, RegistryValueKind.DWord);
-                    key.SetValue(
-                        "PagingFiles",
-                        new[] { @"?:\pagefile.sys" },
-                        RegistryValueKind.MultiString);
+                    // "Windows decides" on the system drive (PagefileList.NewList). With no page
+                    // file on another drive that's Windows' own default, managed for every drive;
+                    // with one, it stays and only the system drive goes back to Windows deciding.
+                    var existing = PagefileList.Parse(key.GetValue("PagingFiles") as string[]);
+                    var (lines, auto) = PagefileList.NewList(existing, SystemDriveLetter, 0, 0);
+                    key.SetValue("AutomaticManagedPagefile", auto ? 1 : 0, RegistryValueKind.DWord);
+                    key.SetValue("PagingFiles", lines.ToArray(), RegistryValueKind.MultiString);
                 }
 
                 Log.Info("MemoryService", "Pagefile reverted to Windows-managed");

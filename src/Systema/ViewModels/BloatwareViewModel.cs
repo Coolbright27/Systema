@@ -47,6 +47,15 @@ public partial class BloatwareViewModel : ObservableObject, IAutoRefreshable
     [ObservableProperty] private bool   _isLoading;
     [ObservableProperty] private bool   _isRemoving;
     [ObservableProperty] private string _statusMessage   = string.Empty;
+
+    // ── Status line (Core/StatusLineRules.cs) ─────────────────────────────────
+    // The rescan after Remove used to blank the line within a second, so "3 apps removed" or
+    // "Could not remove..." was never seen (audit #19). The scan now only uses the line when the
+    // rules say it's free. Anything else written here counts as a result.
+    private readonly StatusLine _statusLine = new();
+    partial void OnStatusMessageChanged(string value) => _statusLine.Shown(StatusKind.Done);
+    private void ShowStatus(string text, StatusKind kind) { StatusMessage = text; _statusLine.Shown(kind); }
+
     [ObservableProperty] private string _scanSummary     = string.Empty;
     [ObservableProperty] private bool   _hasApps;
     [ObservableProperty] private bool   _hasScannedOnce;
@@ -92,10 +101,14 @@ public partial class BloatwareViewModel : ObservableObject, IAutoRefreshable
     [RelayCommand]
     private Task RescanAsync() => DoScanAsync();
 
+    /// <summary>Ticks every app Core/AppCleanupRules.cs says "Select all" should. The ones it leaves
+    /// out (Media Player, work or school Teams) keep whatever tick they already had.</summary>
     [RelayCommand]
     private void SelectAll()
     {
-        foreach (var app in Apps) app.IsSelected = true;
+        foreach (var app in Apps)
+            if (AppCleanupRules.ForSelectAll(app.PackageName).Action == SelectAllAction.Tick)
+                app.IsSelected = true;
         OnPropertyChanged(nameof(SelectedCount));
     }
 
@@ -140,16 +153,18 @@ public partial class BloatwareViewModel : ObservableObject, IAutoRefreshable
         StatusMessage = string.Empty;
 
         // ── Safety restore point ──────────────────────────────────────────────
+        // RestorePointService says honestly when Windows didn't make one (Core/RestorePointRules.cs).
+        // That note goes into the summary at the end, so it isn't lost under "Removing...".
+        string? restoreNote = null;
         if (!_settings.SkipRestorePoint)
         {
-            StatusMessage = "Creating a safety restore point before making changes...";
+            ShowStatus("Creating a safety restore point before making changes...", StatusKind.Working);
             var rp = await _restore.CreateAsync("Systema — Before App Cleanup");
             if (!rp.Success)
             {
                 var raw   = rp.Message?.Replace("\0", "").Trim() ?? "";
-                var rpMsg = raw.Length > 0 ? raw : "unknown error";
-                StatusMessage = $"Warning: Could not create restore point ({rpMsg}). Proceeding anyway.";
-                _log.Warn("BloatwareViewModel", $"Restore point creation failed: {rpMsg}");
+                restoreNote = raw.Length > 0 ? raw : "Windows didn't make a restore point.";
+                _log.Warn("BloatwareViewModel", $"No new restore point: {restoreNote}");
             }
             else
             {
@@ -164,7 +179,7 @@ public partial class BloatwareViewModel : ObservableObject, IAutoRefreshable
 
         foreach (var app in toRemove)
         {
-            StatusMessage = $"Removing {app.DisplayName}...";
+            ShowStatus($"Removing {app.DisplayName}...", StatusKind.Working);
             var result = await _bloatware.RemoveAsync(app.PackageName);
             if (result.Success)
             {
@@ -195,7 +210,8 @@ public partial class BloatwareViewModel : ObservableObject, IAutoRefreshable
             summary = $"{succeeded} removed, {failed} failed: {string.Join(", ", failures)}";
         }
 
-        StatusMessage = summary;
+        if (restoreNote != null) summary = $"{summary} {restoreNote}";
+        ShowStatus(summary, failed == 0 ? StatusKind.Done : StatusKind.Problem);
         _log.Info("BloatwareViewModel", $"Removal complete — {succeeded} OK, {failed} failed.");
 
         IsRemoving = false;
@@ -210,7 +226,10 @@ public partial class BloatwareViewModel : ObservableObject, IAutoRefreshable
     {
         if (Interlocked.CompareExchange(ref _isRefreshing, 1, 0) != 0) return;
         IsLoading     = true;
-        StatusMessage = "Scanning for pre-installed apps...";
+        // The scan only uses the line when it's free, so a removal summary shown just before the
+        // rescan stays up (Core/StatusLineRules.cs). It clears only its own "Scanning" text.
+        bool ownsLine = _statusLine.RefreshMayReplace();
+        if (ownsLine) ShowStatus("Scanning for pre-installed apps...", StatusKind.Working);
         try
         {
             var found = await _bloatware.ScanAsync();
@@ -229,14 +248,14 @@ public partial class BloatwareViewModel : ObservableObject, IAutoRefreshable
                     : $"{found.Count} pre-installed app{(found.Count == 1 ? "" : "s")} found. " +
                       "Select the ones you don't need and click Remove.";
 
-                StatusMessage = string.Empty;
+                if (ownsLine) ShowStatus(string.Empty, StatusKind.Idle);
                 OnPropertyChanged(nameof(SelectedCount));
             });
         }
         catch (Exception ex)
         {
             _log.Error("BloatwareViewModel", "Scan failed", ex);
-            StatusMessage = $"Scan failed: {ex.Message}";
+            ShowStatus($"Scan failed: {ex.Message}", StatusKind.Problem);
         }
         finally
         {

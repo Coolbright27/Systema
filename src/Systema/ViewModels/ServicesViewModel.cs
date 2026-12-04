@@ -533,6 +533,8 @@ public partial class ServicesViewModel : ObservableObject, IAutoRefreshable, IDi
                     preview.Append("\n      – ").Append(s.DisplayName);
                 if (willDisable.Count > 8)
                     preview.Append($"\n      – …and {willDisable.Count - 8} more");
+                if (!_settings.SkipRestorePoint)
+                    preview.Append("\n\nA restore point is made first.");
                 preview.Append("\n\nTurn the switch OFF later to restore these services. Proceed?");
 
                 var confirm = MessageBox.Show(
@@ -552,16 +554,37 @@ public partial class ServicesViewModel : ObservableObject, IAutoRefreshable, IDi
                     return;
                 }
 
+                // The card says a restore point is made first, and none ever was (audit #35). Made
+                // here unless Settings says to skip them, the same way App cleanup does: the
+                // service says honestly when Windows didn't make one (Core/RestorePointRules.cs),
+                // and that note goes on the result so it isn't lost under "Applying...".
+                string? restoreNote = null;
+                if (!_settings.SkipRestorePoint)
+                {
+                    StatusMessage = "Making a restore point first…";
+                    var rp = await _restoreService.CreateAsync("Systema - Before service cleanup");
+                    if (!rp.Success)
+                    {
+                        var raw = rp.Message?.Replace("\0", "").Trim() ?? "";
+                        restoreNote = raw.Length > 0 ? raw : "Windows didn't make a restore point.";
+                        _log.Warn("ServicesViewModel", $"No new restore point before service cleanup: {restoreNote}");
+                    }
+                    else
+                    {
+                        _log.Info("ServicesViewModel", "Restore point made before service cleanup.");
+                    }
+                }
+
                 StatusMessage = "Applying Service Cleanup…";
                 var result = await _serviceControl.DisableRecommendedServicesAsync(GamesInstalled);
-                StatusMessage = result.Message;
+                StatusMessage = restoreNote == null ? result.Message : $"{result.Message} {restoreNote}";
             }
             else
             {
                 // Turning OFF → restore.
                 var confirm = MessageBox.Show(
-                    "This will re-enable every background service this cleanup turned off, setting them " +
-                    "back to Manual start (they start on demand, not at boot).\n\nProceed?",
+                    "This puts every background service this cleanup changed back to how it was before, " +
+                    "including the ones that used to start with Windows.\n\nProceed?",
                     "Restore Services",
                     MessageBoxButton.OKCancel,
                     MessageBoxImage.Warning,

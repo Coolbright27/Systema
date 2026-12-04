@@ -95,9 +95,11 @@ public class OptionalFeaturesService
         ["SNMP"]                                       = "Simple Network Management Protocol for monitoring network devices. Used in enterprise environments. Not needed on home PCs.",
 
         // ── SMB / file sharing ────────────────────────────────────────────────
-        ["SMB1Protocol"]                               = "SMB 1.0 — an old and insecure file sharing protocol with known critical vulnerabilities (used by WannaCry ransomware). Remove this.",
-        ["SMB1Protocol-Server"]                        = "SMB 1.0 server — allows other devices to connect to this PC using the insecure legacy SMB 1.0 protocol. Remove this.",
-        ["SMB1Protocol-Client"]                        = "SMB 1.0 client — allows this PC to connect to old file servers using the insecure SMB 1.0 protocol. Remove this.",
+        // Honest about who needs it (Core/SmbV1Rules.cs): Windows removes it by itself when nothing
+        // uses it, so one that's still installed is probably in use.
+        ["SMB1Protocol"]                               = "SMB 1.0, the old file-sharing protocol with known security holes (WannaCry spread through it). Windows removes it by itself when nothing uses it, so if it's here, something might: an old NAS drive, or a printer that scans to a shared folder. Remove it if nothing on your network needs it.",
+        ["SMB1Protocol-Server"]                        = "SMB 1.0 server: lets old devices open this PC's shared folders over the insecure SMB 1.0 protocol. Remove it unless an old device needs to reach this PC.",
+        ["SMB1Protocol-Client"]                        = "SMB 1.0 client: lets this PC open shared folders on old devices, like an old NAS drive. Remove it if nothing on your network needs it.",
 
         // ── Remote Differential Compression ──────────────────────────────────
         ["MSRDC-Infrastructure"]                       = "Remote Differential Compression API for efficient data sync over networks. Used by some sync and backup tools.",
@@ -317,8 +319,31 @@ public class OptionalFeaturesService
         return File.Exists(Path.Combine(driversDir, "mrxsmb10.sys"));
     }
 
-    /// <summary>Removes the SMBv1 protocol feature via DISM.</summary>
-    public Task<TweakResult> RemoveSMBv1Async() => DisableFeatureAsync("SMB1Protocol");
+    /// <summary>
+    /// Removes the SMBv1 protocol feature via DISM, and remembers a successful removal for this
+    /// boot: DISM only schedules it (exit 3010), so the driver file IsSMBv1Present looks for stays
+    /// until the next restart. Without the note every check saw SMBv1 "still present" and Auto
+    /// Pilot ran another multi-minute DISM job each pass until the user restarted.
+    /// </summary>
+    public async Task<TweakResult> RemoveSMBv1Async()
+    {
+        var result = await DisableFeatureAsync("SMB1Protocol");
+        if (result.Success) new SettingsService().SmbV1RemovalBootTicks = CurrentBootTicks();
+        return result;
+    }
+
+    /// <summary>True when SMBv1 was removed earlier in THIS boot and only the restart is left.</summary>
+    public bool IsSMBv1RemovalPendingRestart() =>
+        SameBoot(new SettingsService().SmbV1RemovalBootTicks, CurrentBootTicks());
+
+    /// <summary>When this boot started, as UTC ticks (derived from the uptime counter).</summary>
+    internal static long CurrentBootTicks() =>
+        (DateTime.UtcNow - TimeSpan.FromMilliseconds(Environment.TickCount64)).Ticks;
+
+    /// <summary>True when a recorded boot is this one. Zero (never recorded) never matches; the
+    /// one-minute slack absorbs clock drift between the two readings.</summary>
+    internal static bool SameBoot(long recordedBootTicks, long currentBootTicks) =>
+        recordedBootTicks != 0 && Math.Abs(recordedBootTicks - currentBootTicks) <= TimeSpan.TicksPerMinute;
 
     public async Task<TweakResult> DisableFeatureAsync(string featureName)
     {

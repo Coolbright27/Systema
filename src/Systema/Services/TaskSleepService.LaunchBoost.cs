@@ -34,8 +34,9 @@ public sealed partial class TaskSleepService
     //   SEES      every new process twice over: the Win32_ProcessStartTrace event and a 300 ms
     //             toolhelp poll (whichever is first; the claim in ApplyLaunchBoost stops doubles).
     //   DECIDES   with Core/LaunchBoostRules.cs: names never boosted, then the ordered launch rules
-    //             (opened from the shell or a launcher stub it started → boost; a boosting parent's
-    //             child → rides that boost; everything else → left alone).
+    //             (opened from the shell, a launcher stub it started, or a Store app the shell host
+    //             opened → boost; a boosting parent's child → rides that boost; everything else →
+    //             left alone).
     //   BOOSTS    CPU High, I/O High and efficiency mode off (each per its setting); page priority
     //             back to Normal if a napped parent left it lower; GPU scheduling to Realtime only
     //             if "GPU priority" is on (off by default), with the auto-disable safety net below.
@@ -49,6 +50,11 @@ public sealed partial class TaskSleepService
 
     private System.Threading.Timer? _launchBoostTimer;
     private readonly object _launchBoostLock = new();
+
+    // Games the launch rules skipped by install folder, logged once per name. Touched by the WMI
+    // callback and the poll at once, so it's a concurrent set.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _lbGameSkipNames = new(StringComparer.OrdinalIgnoreCase);
+
     private HashSet<int> _lbKnownPids = new();
     private readonly Dictionary<int, LaunchBoostEntry> _lbBoosted = new();
 
@@ -284,7 +290,7 @@ public sealed partial class TaskSleepService
 
             // Boost ONLY a genuine user launch (shell-spawned) or a child riding its
             // parent's active session window — never background/scheduled spawns.
-            if (!ShouldLaunchBoost(ppid, name, s, DateTime.UtcNow, out DateTime expiry))
+            if (!ShouldLaunchBoost(pid, ppid, name, s, DateTime.UtcNow, out DateTime expiry))
                 return;
 
             ApplyLaunchBoost(pid, name, s, expiry);
@@ -343,7 +349,7 @@ public sealed partial class TaskSleepService
                 lock (_launchBoostLock) alreadyBoosted = _lbBoosted.ContainsKey(pid);
                 if (alreadyBoosted) continue;
 
-                if (!ShouldLaunchBoost(ppid, name, s, now, out DateTime expiry)) continue;
+                if (!ShouldLaunchBoost(pid, ppid, name, s, now, out DateTime expiry)) continue;
                 ApplyLaunchBoost(pid, name, s, expiry);
             }
             _lbKnownPids = currentPids;                          // forget exited PIDs; mark current as seen
@@ -403,27 +409,36 @@ public sealed partial class TaskSleepService
     /// <summary>The nap engine's name lists that <see cref="LaunchBoostNames"/> consults.</summary>
     private LaunchBoostNames.NameLists BoostNameLists => new(
         IsWindowsProcess:   n => SystemProcessNames.Contains(n),
-        IsSecuritySoftware: n => SecurityCriticalProcessNames.Contains(n) || _detectedAvProcessNames.Contains(n));
+        IsSecuritySoftware: n => SecurityCriticalProcessNames.Contains(n) || _detectedAvProcessNames.Contains(n),
+        IsGame:             GameBoosterService.IsGameOrAntiCheatName);
 
     /// <summary>
-    /// Asks <see cref="LaunchBoostRules"/> about a newly seen process. The parent facts are lazy,
-    /// so a launch the early rules decide never pays for a process lookup or a full snapshot.
+    /// Asks <see cref="LaunchBoostRules"/> about a newly seen process. The costly facts are lazy,
+    /// so a launch the early rules decide never pays for a path lookup, a process lookup or a full
+    /// snapshot.
     /// </summary>
-    private LaunchDecision DecideLaunch(int ppid, string name, out DateTime? parentExpiry)
+    private LaunchDecision DecideLaunch(int pid, int ppid, string name, out DateTime? parentExpiry)
     {
         DateTime? pExp = null;
         lock (_launchBoostLock)
             if (_lbBoosted.TryGetValue(ppid, out var parentEntry)) pExp = parentEntry.Expiry;
         parentExpiry = pExp;
 
+        // Read once, and only if a rule gets that far: the game checks and the Store check share it.
+        var exePath = new Lazy<string?>(() => GetProcessImagePath(pid));
+
         return LaunchBoostRules.Decide(new LaunchFacts(
             Boostable:            LaunchBoostNames.NeverBoostReason(name, BoostNameLists) == null,
+            InGameLibrary:        new(() => GameProcesses.IsGameInstall(exePath.Value)),
             ParentPid:            ppid,
             ParentBoosted:        pExp.HasValue,
             ParentNapped:         new(() => _throttledPids.ContainsKey(ppid) || _napBuckets.IsNapped(ppid)),
             ParentName:           new(() => GetProcessNameSafe(ppid)),
             ParentAge:            new(() => GetProcessAgeSafe(ppid)),
-            ParentStartedByShell: new(() => WasStartedByShell(ppid))));
+            ParentStartedByShell: new(() => WasStartedByShell(ppid)),
+            StoreApp:             new(() => GameProcesses.StorePackageRoot(exePath.Value) != null),
+            // A command line that can't be read counts as background work: unknown, so left alone.
+            BackgroundActivation: new(() => GetProcessCommandLine(pid) is not { } cmd || LaunchBoostRules.HasBackgroundFlag(cmd))));
     }
 
     /// <summary>
@@ -431,9 +446,11 @@ public sealed partial class TaskSleepService
     /// a child riding its parent's boost ends with it, so the whole app gets ONE window (a child that
     /// spawns part way through doesn't start a fresh one, and none are boosted once it closes).
     /// </summary>
-    private bool ShouldLaunchBoost(int ppid, string name, TaskSleepSettings s, DateTime now, out DateTime expiry)
+    private bool ShouldLaunchBoost(int pid, int ppid, string name, TaskSleepSettings s, DateTime now, out DateTime expiry)
     {
-        var decision = DecideLaunch(ppid, name, out DateTime? parentExpiry);
+        var decision = DecideLaunch(pid, ppid, name, out DateTime? parentExpiry);
+        if (decision.Rule == LaunchBoostRules.InGameLibraryRule && _lbGameSkipNames.TryAdd(name, 0))
+            _log.Info("TaskSleepService", $"Launch Boost: '{name}' is installed in a game library; games are never boosted");
         expiry = decision.Action switch
         {
             LaunchAction.RideParentBoost => parentExpiry!.Value,
@@ -460,8 +477,42 @@ public sealed partial class TaskSleepService
         catch { return null; }
     }
 
+    private const int ProcessCommandLineInfo   = 60;                       // ProcessCommandLineInformation
+    private const int StatusInfoLengthMismatch = unchecked((int)0xC0000004);
+
+    /// <summary>A process's command line, or null when it can't be read (it exited, or access
+    /// was refused). Windows returns it as a UNICODE_STRING followed by the text itself.</summary>
+    private static string? GetProcessCommandLine(int pid)
+    {
+        IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h == IntPtr.Zero) return null;
+        try
+        {
+            int size = 2048;
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                IntPtr buf = Marshal.AllocHGlobal(size);
+                try
+                {
+                    int status = NtQueryInformationProcess(h, ProcessCommandLineInfo, buf, size, out int needed);
+                    if (status == StatusInfoLengthMismatch && needed > size) { size = needed; continue; }
+                    if (status != 0) return null;
+                    int chars = (ushort)Marshal.ReadInt16(buf) / 2;           // UNICODE_STRING.Length, in bytes
+                    IntPtr text = Marshal.ReadIntPtr(buf, IntPtr.Size);        // UNICODE_STRING.Buffer
+                    return chars == 0 || text == IntPtr.Zero ? "" : Marshal.PtrToStringUni(text, chars);
+                }
+                finally { Marshal.FreeHGlobal(buf); }
+            }
+            return null;
+        }
+        catch { return null; }
+        finally { CloseHandle(h); }
+    }
+
     private void ApplyLaunchBoost(int pid, string name, TaskSleepSettings s, DateTime expiryUtc)
     {
+        // A game "Raise game priority" owns: its priority is the game's highest (never Realtime).
+        if (Systema.Core.BoostedGameRegistry.IsRaisedGame(pid)) return;
         IntPtr h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
         if (h == IntPtr.Zero) return;
         try
@@ -493,7 +544,7 @@ public sealed partial class TaskSleepService
 
             if (s.LaunchBoostCpu)               SetPriorityClass(h, HIGH_PRIORITY_CLASS);
 
-            if (s.LaunchBoostIo)                SetIoPriorityLevel(h, IO_PRIORITY_HIGH);
+            if (s.LaunchBoostIo)                SetIoPriorityHigh(h);
             if (s.LaunchBoostDisableEfficiency) SetEfficiencyMode(h, false);
 
             // Page priority. A launching process is faulting in its exe and DLLs, which is exactly
@@ -523,7 +574,9 @@ public sealed partial class TaskSleepService
             // priority and efficiency-off, just no GPU. A log line tells us once.
             int?  origGpu    = null;
             bool  gpuApplied = false;
-            if (s.LaunchBoostGpu && !_gpuBoostDisabledForSession)
+            // Asked again right here: if Game Boost raised this as the game while the launch boost
+            // was being applied, its GPU stays at the game's High, never Launch Boost's Realtime.
+            if (s.LaunchBoostGpu && !_gpuBoostDisabledForSession && !Systema.Core.BoostedGameRegistry.IsRaisedGame(pid))
             {
                 try
                 {
@@ -604,12 +657,13 @@ public sealed partial class TaskSleepService
     /// here) to avoid needless GPU-scheduler churn.</summary>
     private void ReassertLaunchBoost(int pid, TaskSleepSettings s)
     {
+        if (Systema.Core.BoostedGameRegistry.IsRaisedGame(pid)) return;   // the game's own levels now
         IntPtr h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
         if (h == IntPtr.Zero) return;
         try
         {
             if (s.LaunchBoostCpu)               SetPriorityClass(h, HIGH_PRIORITY_CLASS);
-            if (s.LaunchBoostIo)                SetIoPriorityLevel(h, IO_PRIORITY_HIGH);
+            if (s.LaunchBoostIo)                SetIoPriorityHigh(h);
             if (s.LaunchBoostDisableEfficiency) SetEfficiencyMode(h, false);   // force EcoQoS back off
         }
         catch { /* process may have exited mid-tick — harmless */ }
@@ -618,6 +672,9 @@ public sealed partial class TaskSleepService
 
     private void RestoreLaunchBoost(int pid, LaunchBoostEntry e)
     {
+        // "Raise game priority" took this one over as the game: putting Launch Boost's originals
+        // back would drag the game down to Normal mid-boost. Game Boost puts it back at its end.
+        if (Systema.Core.BoostedGameRegistry.IsRaisedGame(pid)) return;
         IntPtr h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
         if (h == IntPtr.Zero) return;   // process exited — nothing to restore
         try
@@ -642,6 +699,28 @@ public sealed partial class TaskSleepService
         }
         catch (Exception ex) { _log.Warn("TaskSleepService", $"RestoreLaunchBoost({e.Name}) failed: {ex.Message}"); }
         finally { CloseHandle(h); }
+    }
+
+    // ── I/O priority High ─────────────────────────────────────────────────────
+    // Windows refuses I/O priority High (0xC0000061, privilege not held: tested on the dev PC)
+    // unless "Increase scheduling priority" is switched on in our own token. Admins hold it, off
+    // until asked for, and nothing asked: Launch Boost's "I/O High" never took. It's switched on
+    // once per run now, and a refusal that's still there is logged once.
+    private static int _ioPrivilegeTried;   // 0 = not yet
+    private static int _ioRefusalLogged;
+
+    private static void SetIoPriorityHigh(IntPtr h)
+    {
+        if (System.Threading.Interlocked.Exchange(ref _ioPrivilegeTried, 1) == 0
+            && !Systema.Core.TokenPrivileges.Enable("SeIncreaseBasePriorityPrivilege"))
+            _log.Warn("TaskSleepService", "Launch Boost: Windows didn't grant 'Increase scheduling priority', so I/O priority stays Normal.");
+
+        int level = IO_PRIORITY_HIGH;
+        int status;
+        try { status = NtSetInformationProcess(h, PROCESS_IO_PRIORITY_CLASS, ref level, sizeof(int)); }
+        catch (Exception ex) { _log.Warn("TaskSleepService", $"SetIoPriorityHigh failed: {ex.Message}"); return; }
+        if (status != 0 && System.Threading.Interlocked.Exchange(ref _ioRefusalLogged, 1) == 0)
+            _log.Warn("TaskSleepService", $"Launch Boost: Windows refused I/O priority High (0x{status:X8}).");
     }
 
     /// <summary>Thread-safe activity-log entry for Launch Boost (the timer runs off the monitor thread,

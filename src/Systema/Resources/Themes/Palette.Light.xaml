@@ -85,6 +85,10 @@
     <SolidColorBrush x:Key="CautionAlpha23Brush"    Color="#3A9D5D00"/>
     <SolidColorBrush x:Key="CriticalAlpha10Brush"   Color="#1AC42B1C"/>
     <SolidColorBrush x:Key="CriticalAlpha13Brush"   Color="#22C42B1C"/>
+    <!-- Windows' own warning and error bar backgrounds (WinUI InfoBar: SystemFillColorCaution /
+         CriticalBackground). -->
+    <SolidColorBrush x:Key="CautionBackgroundBrush"  Color="#FFF4CE"/>
+    <SolidColorBrush x:Key="CriticalBackgroundBrush" Color="#FDE7E9"/>
 
     <!-- Windows 11 InfoBar backgrounds for the badges. -->
     <SolidColorBrush x:Key="BadgeNappingBrush"      Color="#FFF4CE"/>

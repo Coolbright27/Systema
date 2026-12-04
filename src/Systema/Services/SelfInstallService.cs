@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using Microsoft.Win32;
+using Systema.Core;
 
 namespace Systema.Services;
 
@@ -24,7 +25,9 @@ namespace Systema.Services;
 /// existing users keep updating exactly as before. The canonical install location
 /// is <c>%ProgramFiles%\Systema</c> — the same path Inno uses — so an
 /// already-installed (Inno or self-installed) copy is detected via
-/// <see cref="IsRunningInstalled"/> and this code stays dormant for it.
+/// <see cref="IsRunningInstalled"/> and this code stays dormant for it. Since 0.7.379
+/// that also counts a copy the installer put somewhere else ("Install for me only", a
+/// custom folder; Core/InstallPlaceRules.cs), which used to be asked on every launch.
 /// </para>
 /// </summary>
 public static class SelfInstallService
@@ -42,18 +45,54 @@ public static class SelfInstallService
     private const string UninstallKey =
         @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Systema";
 
-    /// <summary>True when the running exe IS the installed copy (in Program Files\Systema).</summary>
+    /// <summary>The Inno installer's uninstall record: its AppId (installer/systema_setup.iss) plus
+    /// "_is1". In HKLM for an install for everyone, in HKCU for "Install for me only".</summary>
+    internal const string InnoUninstallKey =
+        @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{A1B2C3D4-E5F6-7890-ABCD-EF1234567890}_is1";
+
+    /// <summary>
+    /// True when the running exe is an installed copy (Core/InstallPlaceRules.cs): the Program
+    /// Files copy, or one the installer put somewhere else. Only a fresh download is offered
+    /// "Install Systema on this PC?".
+    /// </summary>
     public static bool IsRunningInstalled()
     {
+        var decision = InstallPlaceRules.Decide(CurrentPlace());
+        return decision.Place == InstallPlace.Installed;
+    }
+
+    /// <summary>The facts InstallPlaceRules decides from, read now.</summary>
+    internal static InstallPlaceFacts CurrentPlace()
+    {
+        string? self = null;
+        try { self = Environment.ProcessPath; } catch { }
+
+        var folders = new List<string>();
+        foreach (var hive in new[] { Registry.LocalMachine, Registry.CurrentUser })
+        {
+            try
+            {
+                using var key = hive.OpenSubKey(InnoUninstallKey);
+                if (key?.GetValue("InstallLocation") is string where && where.Length > 0) folders.Add(where);
+            }
+            catch { /* unreadable: not this one */ }
+        }
+
+        bool uninstaller = false;
         try
         {
-            var self = Environment.ProcessPath;
-            return self != null &&
-                   string.Equals(Path.GetFullPath(self), Path.GetFullPath(InstalledExe),
-                                 StringComparison.OrdinalIgnoreCase);
+            string? dir = string.IsNullOrEmpty(self) ? null : Path.GetDirectoryName(self);
+            uninstaller = dir != null && File.Exists(Path.Combine(dir, "unins000.exe"));
         }
-        catch { return false; }
+        catch { }
+
+        return new InstallPlaceFacts(self, InstalledExe, folders, uninstaller);
     }
+
+    /// <summary>True when the running exe is the Program Files copy itself, so installing would
+    /// copy it onto itself.</summary>
+    private static bool IsRunningFromInstallDir() =>
+        InstallPlaceRules.SamePath(Environment.ProcessPath, InstalledExe);
 
     /// <summary>True when Systema is already installed at the canonical location.</summary>
     public static bool IsInstalled()
@@ -76,7 +115,9 @@ public static class SelfInstallService
 
             bool wasInstalled = IsInstalled();   // already on disk → this is an update, not a first install
 
-            if (!IsRunningInstalled())
+            // Copy unless this IS the Program Files copy. (Not IsRunningInstalled: that also counts a
+            // copy the installer put elsewhere, and this always installs to Program Files.)
+            if (!IsRunningFromInstallDir())
             {
                 Directory.CreateDirectory(InstallDir);
                 // Free the target exe if a previous copy is running (update-in-place).
@@ -212,6 +253,12 @@ public static class SelfInstallService
             var deadline = DateTime.UtcNow.AddSeconds(3);
             while (DateTime.UtcNow < deadline && others.Any(p => !HasExitedSafe(p)))
                 System.Threading.Thread.Sleep(250);
+
+            // Still running: ask it to lift its CPU caps before it's killed, or every app it had
+            // napped stays at ~1% CPU until that app restarts (a cap can't be lifted once its
+            // owner is gone).
+            if (others.Any(p => !HasExitedSafe(p)))
+                Systema.Core.NapReleaseSignal.RequestAndWait(TimeSpan.FromSeconds(4));
 
             // Force-close whatever is still alive — single Kill only.
             foreach (var p in others)

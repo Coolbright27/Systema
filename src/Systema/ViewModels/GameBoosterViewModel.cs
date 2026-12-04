@@ -46,6 +46,16 @@ public partial class GameBoosterViewModel : ObservableObject, IAutoRefreshable, 
     [ObservableProperty] private bool   _manualBoostEnabled;
     [ObservableProperty] private string _manualBoostTimeRemaining = "";
     [ObservableProperty] private string _statusMessage   = "Ready.";
+
+    // ── Status line (Core/StatusLineRules.cs) ─────────────────────────────────
+    // The 1-second refresh used to write "Games detected" over every result, errors included, so
+    // they were gone before they could be read (audit #19). Now it only does when the rules
+    // allow. Anything else written here counts as a result.
+    private readonly StatusLine _statusLine = new();
+    partial void OnStatusMessageChanged(string value) => _statusLine.Shown(StatusKind.Done);
+    private void ShowStatus(string text, StatusKind kind) { StatusMessage = text; _statusLine.Shown(kind); }
+    private void ShowRefreshStatus(string text) { if (_statusLine.RefreshMayReplace()) ShowStatus(text, StatusKind.Idle); }
+
     [ObservableProperty] private string _activeGameName  = "—";
     [ObservableProperty] private bool   _gamesInstalled;
     [ObservableProperty] private int    _checkIntervalMinutes = 2;
@@ -66,6 +76,8 @@ public partial class GameBoosterViewModel : ObservableObject, IAutoRefreshable, 
     [ObservableProperty] private bool _disableWifiOnEthernet;
     [ObservableProperty] private bool _disableBluetoothOnBoost;
     [ObservableProperty] private bool _preventSleepOnBoost;
+    /// <summary>"Raise game priority" (on by default since 0.7.390, with a warning; Services/GamePriorityService.cs).</summary>
+    [ObservableProperty] private bool _raiseGamePriority;
 
     // ── Battery Pause (vendor-specific charge control) ────────────────────────
     [ObservableProperty] private bool   _pauseChargingOnBoost;
@@ -128,7 +140,10 @@ public partial class GameBoosterViewModel : ObservableObject, IAutoRefreshable, 
         _settings.GameBoosterDisableBluetooth      = DisableBluetoothOnBoost;
         _settings.GameBoosterPreventSleep          = PreventSleepOnBoost;
         _settings.GameBoosterPauseCharging         = PauseChargingOnBoost;
+        _settings.GameBoosterRaiseGamePriority     = RaiseGamePriority;
     }
+
+    partial void OnRaiseGamePriorityChanged(bool value)            => PersistBoostOptions();
 
     partial void OnFreeMemoryOnBoostChanged(bool value)            => PersistBoostOptions();
     partial void OnSuppressNotificationsChanged(bool value)        => PersistBoostOptions();
@@ -163,7 +178,7 @@ public partial class GameBoosterViewModel : ObservableObject, IAutoRefreshable, 
     [RelayCommand]
     private async Task StopBoostAsync()
     {
-        StatusMessage = "Stopping boost…";
+        ShowStatus("Stopping boost…", StatusKind.Working);
         await _gameBooster.DisableManualBoostAsync();
         // Keep the manual toggle visually in sync without re-entering the callback.
         _suppressManualBoostSideEffect = true;
@@ -291,9 +306,9 @@ public partial class GameBoosterViewModel : ObservableObject, IAutoRefreshable, 
         }
         GamesInstalled     = _gameBooster.GamesInstalled;
         ActiveGameName     = _gameBooster.ActiveGameName ?? "—";
-        StatusMessage      = _gameBooster.BoostActive
+        ShowRefreshStatus(_gameBooster.BoostActive
             ? $"Boosting: {ActiveGameName}"
-            : (GamesInstalled ? "Games detected — monitoring." : "No games detected.");
+            : (GamesInstalled ? "Games detected. Watching for one to start." : "No games detected."));
         return Task.CompletedTask;
     }
 
@@ -335,7 +350,7 @@ public partial class GameBoosterViewModel : ObservableObject, IAutoRefreshable, 
         {
             if (enable)
             {
-                StatusMessage = "Activating boost...";
+                ShowStatus("Activating boost...", StatusKind.Working);
                 await _gameBooster.EnableManualBoostAsync();
                 StatusMessage = "Manual boost enabled — auto-disables after 6 hours.";
             }
@@ -349,7 +364,7 @@ public partial class GameBoosterViewModel : ObservableObject, IAutoRefreshable, 
         {
             _log.Error("GameBoosterViewModel",
                 $"Manual boost {(enable ? "enable" : "disable")} failed", ex);
-            StatusMessage = $"Manual boost error: {ex.Message}";
+            ShowStatus($"Manual boost error: {ex.Message}", StatusKind.Problem);
             // Snap the toggle back to the service's real state without re-firing
             // this handler (otherwise a failed enable would leave the UI lying).
             _suppressManualBoostSideEffect = true;
@@ -362,17 +377,17 @@ public partial class GameBoosterViewModel : ObservableObject, IAutoRefreshable, 
     [RelayCommand]
     private async Task ScanNowAsync()
     {
-        StatusMessage = "Scanning for games...";
+        ShowStatus("Scanning for games...", StatusKind.Working);
         try
         {
             await _gameBooster.ForceCheckAsync();
             GamesInstalled = _gameBooster.GamesInstalled;
-            StatusMessage  = GamesInstalled ? "Games detected on this system." : "No games detected.";
+            ShowStatus(GamesInstalled ? "Games detected on this system." : "No games detected.", StatusKind.Done);
         }
         catch (Exception ex)
         {
             _log.Error("GameBoosterViewModel", "Force scan failed", ex);
-            StatusMessage = $"Scan error: {ex.Message}";
+            ShowStatus($"Scan error: {ex.Message}", StatusKind.Problem);
         }
     }
 
@@ -403,6 +418,7 @@ public partial class GameBoosterViewModel : ObservableObject, IAutoRefreshable, 
         DisableBluetoothOnBoost = _settings.GameBoosterDisableBluetooth;
         PreventSleepOnBoost     = _settings.GameBoosterPreventSleep;
         PauseChargingOnBoost    = _settings.GameBoosterPauseCharging;
+        RaiseGamePriority       = _settings.GameBoosterRaiseGamePriority;
         GameBoosterEnabled      = _settings.GameBoosterEnabled;
 
         // Force every binding to re-evaluate unconditionally. CommunityToolkit.Mvvm's setter
@@ -428,6 +444,7 @@ public partial class GameBoosterViewModel : ObservableObject, IAutoRefreshable, 
         OnPropertyChanged(nameof(DisableBluetoothOnBoost));
         OnPropertyChanged(nameof(PreventSleepOnBoost));
         OnPropertyChanged(nameof(PauseChargingOnBoost));
+        OnPropertyChanged(nameof(RaiseGamePriority));
         OnPropertyChanged(nameof(GameBoosterEnabled));
         }
         finally { _loadingSettings = false; }

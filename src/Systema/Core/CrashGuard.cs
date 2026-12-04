@@ -429,6 +429,11 @@ public static class CrashGuard
             string exe = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName ?? "";
             if (string.IsNullOrEmpty(exe)) return;
 
+            // The fresh instance kills this one, and a CPU cap left behind by a killed Systema can
+            // never be lifted: every napped app would stay at ~1% until it restarts. The engine's
+            // release listener runs on its own thread, so it answers even with this UI wedged.
+            NapReleaseSignal.RequestAndWait(TimeSpan.FromSeconds(5));
+
             // Clear the liveness file so the fresh instance immediately sees this one
             // as stale and reclaims the single-instance mutex (killing this ghost).
             try { Systema.Services.HeartbeatService.Clear(); } catch { }
@@ -536,22 +541,8 @@ public static class CrashGuard
         catch { return "?"; }
     }
 
-    private static string GetOsString()
-    {
-        try
-        {
-            using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
-            if (key != null)
-            {
-                var name    = key.GetValue("ProductName") as string ?? "Windows";
-                var display = key.GetValue("DisplayVersion") as string ?? "";
-                var build   = key.GetValue("CurrentBuildNumber") as string ?? "";
-                return $"{name} {display} (Build {build})".Trim();
-            }
-        }
-        catch { }
-        return Environment.OSVersion.VersionString;
-    }
+    // Read as it is, ProductName says "Windows 10" on Windows 11 (Core/WindowsVersion.cs).
+    private static string GetOsString() => WindowsVersion.Describe();
 
     private static string GetTotalRamMb()
     {

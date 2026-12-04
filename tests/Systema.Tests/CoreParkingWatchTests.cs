@@ -25,7 +25,9 @@ public class CoreParkingWatchTests
     [Fact]
     public void PlanChangesReEnforceParking()
     {
-        var svc = Read("src", "Systema", "Services", "CoreParkingService.cs");
+        // Line endings normalized: the 800-character window below must mean the same thing whether
+        // the checkout has LF or CRLF (a CRLF checkout pushed Task.Delay just outside it).
+        var svc = Read("src", "Systema", "Services", "CoreParkingService.cs").Replace("\r\n", "\n");
 
         Assert.Contains("StartPlanWatch", svc);
 
@@ -96,9 +98,10 @@ public class CoreParkingWatchTests
         Assert.True(at > 0);
         string body = svc[at..(at + 2600)];
 
-        // It must walk the whole table rather than reading one sentinel back.
+        // It must walk the whole table rather than reading one sentinel back: the plan's own table,
+        // so High Performance and Ultimate are held at full speed and every other plan at efficiency.
         Assert.Contains("foreach", body);
-        Assert.Contains("ParkingSettings(floorPercent: 0)", body);
+        Assert.Contains("SettingsFor(now)", body);
 
         // Both power sources, since OEM tools reset AC and DC independently.
         Assert.Contains("ac: true", body);

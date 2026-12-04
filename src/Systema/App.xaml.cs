@@ -61,11 +61,16 @@ public partial class App : Application
     private MainWindow?      _mainWindow;
     private MainViewModel?   _mainVm;
     private UpdateService?   _updateService;
+    private WatchdogService? _watchdog;           // the tray's Exit pauses it (Core/WatchdogRules.cs)
+    private SettingsService? _watchdogSettings;
     private HeartbeatService? _heartbeat;
     // Held so the crash / process-exit handlers can restore napped processes (incl. lifting CPU caps)
     // before Systema's handles close — preventing orphaned throttles on every exit path we can run on.
     private TaskSleepViewModel? _taskSleepVm;
     private int _napsRestoredOnShutdown;   // Interlocked guard so the restore runs at most once
+    // Held so every exit path can end an active Game Boost first (EndBoostBeforeExit).
+    private GameBoosterService? _gameBooster;
+    private int _boostEndedForExit;         // Interlocked guard, same as above
 
     // Single-instance guard — prevents the watchdog task from spawning duplicates
     private static Mutex? _singleInstanceMutex;
@@ -130,7 +135,13 @@ public partial class App : Application
         // terminations — restores napped processes (and lifts their CPU caps) before our handles
         // close, so they aren't left orphaned. A hard TerminateProcess / power loss skips this; the
         // startup nap-recovery in TaskSleepService covers what it can in that case.
-        AppDomain.CurrentDomain.ProcessExit += (_, _) => RestoreNapsOnShutdown();
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        {
+            // Normally already done by ExplicitShutdown or OnSessionEnding; this catches any
+            // other way out. Both helpers run at most once.
+            EndBoostBeforeExit("Systema is exiting", TimeSpan.FromSeconds(3));
+            RestoreNapsOnShutdown();
+        };
 
         base.OnStartup(e);
 
@@ -335,6 +346,10 @@ public partial class App : Application
         }
         catch (Exception ex) { Log.Warn("App", $"Show-window signal setup failed: {ex.Message}"); }
 
+        // Light or dark, and the accent colour, from Windows (before any themed window exists,
+        // the previous-crash report below included).
+        ThemeManager.Initialize();
+
         // ── Check for crash from previous session ──
         // CrashGuard writes a sentinel file before risky operations and deletes it
         // when they complete. If it still exists → previous session crashed mid-operation.
@@ -358,8 +373,6 @@ public partial class App : Application
         CrashGuard.Start();
         // Shorter stalls ("hitches") go to the session log as [UiLag] lines (Core/UiLagMonitor.cs).
         UiLagMonitor.Start(Dispatcher);
-        // Light or dark, and the accent colour, from Windows (before any themed window exists).
-        ThemeManager.Initialize();
 
         if (!AdminCheckService.IsAdmin())
         {
@@ -403,6 +416,7 @@ public partial class App : Application
             var processLassoService = new ProcessLassoService();
             var batteryPauseService = new BatteryPauseService();
             var gameboosterService  = new GameBoosterService(serviceControl, settingsService, processLassoService, batteryPauseService);
+            _gameBooster            = gameboosterService;
             var realtekService      = new RealtekCleanerService();
             var coreParkingService  = new CoreParkingService();
             var thermalService      = new ThermalManagementService();
@@ -421,6 +435,28 @@ public partial class App : Application
                 animationService, powerPlanService);
 
             Log.Info("App", "All services instantiated");
+
+            // ── Duplicate "Ultimate Performance" cleanup ──
+            // Older versions made a new hidden Ultimate copy on every Performance Mode switch on
+            // Modern Standby laptops (2,017 on the dev laptop). This deletes all but one, in about
+            // 2 ms each, and does nothing once there's one or none. It runs before the core-parking
+            // re-apply below, whose per-scheme loops are slow with thousands of plans.
+            _ = System.Threading.Tasks.Task.Run(async () =>
+            {
+                try
+                {
+                    await System.Threading.Tasks.Task.Delay(5_000);
+                    PowerPlanService.RemoveDuplicateUltimatePlans();
+                }
+                catch (Exception ex) { Log.Warn("App", $"Duplicate Ultimate plan cleanup failed: {ex.Message}"); }
+            });
+
+            // ── DNS network watch ──
+            // While Systema keeps a DNS profile, this steps aside on networks that need their own
+            // DNS (hotel login pages, Pi-hole, office networks) and comes back after. Event-driven;
+            // does nothing when no profile is kept.
+            try { dnsService.StartNetworkWatch(); }
+            catch (Exception ex) { Log.Warn("App", $"DNS network watch failed to start: {ex.Message}"); }
 
             // ── Core parking re-enforcement on startup ──
             // The SystemaCoreParking scheduled task runs at boot as SYSTEM, but
@@ -526,26 +562,19 @@ public partial class App : Application
             // is available in the background without the user having to opt-in.
             ApplyFirstRunDefaults(settingsService);
 
-            // ── Watchdog self-heal ──
-            // If the user has "Keep Systema Running" enabled but the Task Scheduler task
-            // was wiped by an update or OS reset, silently re-create it now.
-            if (settingsService.KeepSystemaRunning && !watchdogService.IsEnabled)
-            {
-                try
-                {
-                    var exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName ?? string.Empty;
-                    watchdogService.Enable(exePath);
-                    Log.Info("App", "Watchdog task re-registered (was missing on startup)");
-                }
-                catch (Exception ex)
-                {
-                    Log.Warn("App", $"Could not re-register watchdog on startup: {ex.Message}");
-                }
-            }
+            // ── Watchdog ──
+            // "Keep Systema running" on but the task was wiped by an update or OS reset: register
+            // it again. An Exit from the tray paused it: switch it back on now (Core/WatchdogRules.cs).
+            watchdogService.CheckAtStart(settingsService);
+            _watchdog         = watchdogService;
+            _watchdogSettings = settingsService;
 
             // TaskSleepViewModel must be created before DashboardViewModel (dashboard reads its live process list)
             var taskSleepVm   = new TaskSleepViewModel();
             _taskSleepVm = taskSleepVm;   // so crash / process-exit handlers can restore naps before exit
+            // Anything about to kill this copy (the crash guard's restart, a new launch taking over,
+            // Systema installing over itself) asks first, so capped apps aren't left at 1% CPU.
+            NapReleaseSignal.Listen(RestoreNapsOnShutdown);
 
             var dashboardVm   = new DashboardViewModel(
                 gameboosterService, taskSleepVm, serviceControl,
@@ -771,21 +800,37 @@ public partial class App : Application
             // Task Sleep can also be toggled from the window, so re-read the state as the menu
             // opens rather than polling — no background work for a menu nobody has opened.
             _trayService.MenuOpening += () =>
+            {
                 _trayService?.UpdateTaskSleepMenuState(taskSleepVm.IsEnabled);
+                // Tick the plan that's really active (both reads are in-process and quick), and lock
+                // the two while Auto Pilot keeps the plan, like Performance mode's switch.
+                try
+                {
+                    var planLock = AutoPilotSwitchRules.Decide(new AutoPilotSwitchFacts(
+                        AutoPilotOn:     settingsService.AutoPilotModeEnabled,
+                        ManagedOnThisPc: AutoPilotSwitchRules.Manages("PerformanceMode", Recommend.Instance.Profile)));
+                    _trayService?.UpdatePowerPlanMenuState(
+                        balancedActive:        powerPlanService.GetActivePlan() == "Balanced",
+                        bestPerformanceActive: powerPlanService.IsHighPerformanceActive(),
+                        locked:                planLock.Locked);
+                }
+                catch (Exception ex) { Log.Warn("App", $"Tray power-plan tick failed: {ex.Message}"); }
+            };
 
             // ── Power plan submenu ──
+            // The same as flipping Performance mode on the Visual & power page, so the page, battery
+            // modes and the next plug-in agree with the pick (it used to switch the plan behind them).
             _trayService.PowerPlanRequested += plan =>
             {
-                _ = Task.Run(async () =>
+                Dispatcher.BeginInvoke(new Action(() =>
                 {
                     try
                     {
-                        if (plan == "performance") await powerPlanService.SetHighPerformanceAsync();
-                        else                       await powerPlanService.SetBalancedAsync();
+                        visualVm.UsePerformanceMode(plan == "performance");
                         Log.Info("App", $"Power plan changed from the tray menu: {plan}");
                     }
                     catch (Exception ex) { Log.Warn("App", $"Tray power-plan change failed: {ex.Message}"); }
-                });
+                }));
             };
 
             // ── Check for updates ──
@@ -859,12 +904,24 @@ public partial class App : Application
 
             // "--silent" or "--autostart" → tray-only (Ghost Mode); else show window immediately
             bool silent = e.Args.Contains("--silent") || e.Args.Contains("--autostart");
+            // "Running in the background" is said once, not at every boot (Core/StartupNoticeRules.cs).
+            var notice = StartupNoticeRules.Decide(new StartupNoticeFacts(
+                SilentStart: silent, ShownBefore: settingsService.BackgroundNoticeShown));
             if (silent)
             {
                 Log.Info("App", "Silent startup — entering Ghost Mode, tray only");
                 _trayService.EnterGhostMode();
-                _trayService.ShowBalloon("Systema", "Running in the background. Double-click to open.",
-                    System.Windows.Forms.ToolTipIcon.Info);
+                // Tray only from the first moment, exactly as if the window had been closed.
+                // Nothing else stops the page refresh after a silent start (the window that
+                // normally does it never opens), so Home used to refresh every second in the
+                // tray, forever. Auto Pilot's own schedule keeps working without it.
+                _mainVm.SetTrayOnly(true);
+                if (notice.Show)
+                {
+                    _trayService.ShowBalloon("Systema", "Running in the background. Double-click to open.",
+                        System.Windows.Forms.ToolTipIcon.Info);
+                    settingsService.BackgroundNoticeShown = true;
+                }
             }
             else
             {
@@ -916,6 +973,9 @@ public partial class App : Application
         }
 
         _trayService?.ExitGhostMode();
+        // Start the page refresh here too, not only from Window_Activated: if Windows doesn't let
+        // the window take focus as it appears, Activated never fires and the page would sit stale.
+        _mainVm.SetTrayOnly(false);
 
         _mainWindow.Show();
         if (_mainWindow.WindowState == WindowState.Minimized)
@@ -937,6 +997,12 @@ public partial class App : Application
     private void ExplicitShutdown()
     {
         Log.Info("App", "User requested exit from tray");
+        // Exit means closed: with "Keep Systema running" on, the watchdog is paused until Systema
+        // next starts, or it would start Systema again within 5 minutes. A crash never comes
+        // through here, so a crash is still restarted. Never throws.
+        if (_watchdog != null && _watchdogSettings != null) _watchdog.PauseForExit(_watchdogSettings);
+        // First, while everything is still up. Plenty of time here: the user asked to quit.
+        EndBoostBeforeExit("Systema is closing", TimeSpan.FromSeconds(15));
         CrashGuard.Stop();
         _heartbeat?.Dispose();
         _mainVm?.Dispose();
@@ -1057,8 +1123,13 @@ public partial class App : Application
         CrashGuard.Mark($"DOMAIN EXCEPTION: {ex?.GetType().Name}: {ex?.Message}");
 
         // The process is about to die — restore napped processes (and lift their CPU caps) NOW, while
-        // we still can. ProcessExit isn't guaranteed to run on a fatal unhandled exception.
-        if (e.IsTerminating) RestoreNapsOnShutdown();
+        // we still can. ProcessExit isn't guaranteed to run on a fatal unhandled exception. Same for
+        // an active Game Boost: a crash shouldn't leave charging paused until the next start.
+        if (e.IsTerminating)
+        {
+            EndBoostBeforeExit("Systema crashed", TimeSpan.FromSeconds(3));
+            RestoreNapsOnShutdown();
+        }
 
         if (Dispatcher != null && !Dispatcher.CheckAccess())
             Dispatcher.Invoke(() => ShowCrashOnUIThread(ex, "Background Thread Exception"));
@@ -1076,6 +1147,19 @@ public partial class App : Application
         if (System.Threading.Interlocked.Exchange(ref _napsRestoredOnShutdown, 1) != 0) return;
         try { _taskSleepVm?.RestoreAllNaps(); }
         catch (Exception ex) { Log.Warn("App", $"Restore-on-shutdown failed: {ex.Message}"); }
+    }
+
+    /// <summary>
+    /// Ends an active Game Boost before Systema goes away, so nothing it changed for the game
+    /// outlives it (Dell charging held at 50-55%, Bluetooth disabled, Wi-Fi off, notifications
+    /// off). Runs at most once. What doesn't finish within <paramref name="budget"/> stays in
+    /// boost_state.json and the next start puts it back. See GameBoosterService.EndBoostForExit.
+    /// </summary>
+    private void EndBoostBeforeExit(string reason, TimeSpan budget)
+    {
+        if (System.Threading.Interlocked.Exchange(ref _boostEndedForExit, 1) != 0) return;
+        try { _gameBooster?.EndBoostForExit(reason, budget); }
+        catch (Exception ex) { Log.Warn("App", $"Ending Game Boost before exit failed: {ex.Message}"); }
     }
 
     // ── Unobserved Task exceptions ──
@@ -1118,6 +1202,16 @@ public partial class App : Application
     protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
     {
         Log.Info("App", $"Windows session ending ({e.ReasonSessionEnding}) — disposing resources");
+        // Sign-out, restart, shutdown, or an installer closing Systema, which force-closes it if
+        // it isn't gone in time. Naps first: a CPU cap left behind by a killed Systema can never
+        // be lifted, while a boost left behind is in boost_state.json and the next start undoes
+        // it. Lifting caps takes well under a second.
+        RestoreNapsOnShutdown();
+        // Then the boost, as early as possible: Windows gives an app only a second or two here,
+        // and the boost restore does charging first.
+        EndBoostBeforeExit(e.ReasonSessionEnding == ReasonSessionEnding.Logoff
+                               ? "Windows is signing out" : "Windows is shutting down",
+                           TimeSpan.FromSeconds(4));
         CrashGuard.Stop();
         _heartbeat?.Dispose();
         _updateService?.StopAutoUpdate();

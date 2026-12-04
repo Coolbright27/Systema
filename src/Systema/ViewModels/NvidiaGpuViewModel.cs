@@ -79,9 +79,16 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
         {
             _powerModeChanged = (_, e) =>
             {
-                if (e.Mode == Microsoft.Win32.PowerModes.StatusChange) ApplyModeForCurrentPowerSource();
+                if (e.Mode == Microsoft.Win32.PowerModes.StatusChange)
+                    _ = Task.Run(() => EnforceSavedPowerMode(fromPoll: false));
             };
             Microsoft.Win32.SystemEvents.PowerModeChanged += _powerModeChanged;
+
+            // Plug events aren't the only way the mode changes: driver updates reset it, other apps
+            // write it, and the last session can leave the other source's mode behind. The first
+            // check waits for NVIDIA to finish starting at sign-in.
+            _powerModeWatch = new System.Threading.Timer(_ => EnforceSavedPowerMode(fromPoll: true),
+                                                         null, TimeSpan.FromSeconds(15), TimeSpan.FromMinutes(1));
         }
     }
 
@@ -137,15 +144,38 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
         _loading = true;
         try
         {
-            bool maxPerf = _service.IsMaxPerformance(_adapters[0].FullPath);
-            PowerSavingOn = !maxPerf;
-            PowerSavingDetected = maxPerf ? OffText : OnText;
-
+            ReadPowerSaving();
             LoadPowerModes();
 
             StatusMessage = $"Loaded current settings for {AdapterName}.";
         }
         finally { _loading = false; }
+    }
+
+    // Caller sets _loading, so the toggle's change handler doesn't write the value straight back.
+    private void ReadPowerSaving()
+    {
+        bool maxPerf = _service.IsMaxPerformance(_adapters[0].FullPath);
+        PowerSavingOn = !maxPerf;
+        PowerSavingDetected = maxPerf ? OffText : OnText;
+        UpdateRebootHint();
+    }
+
+    // GPU power management (PowerMizer) is read when the driver starts, so a change waits for a
+    // restart. What this boot started with is recorded the first time Systema looks after booting,
+    // so the banner survives Systema restarting and goes away again if the change is undone. Uptime
+    // carries on through a Fast Startup shutdown, which doesn't reload the driver either. The power
+    // management mode is a live driver setting and never needs a restart.
+    private void UpdateRebootHint()
+    {
+        bool now  = _service.IsMaxPerformance(_adapters[0].FullPath);
+        long boot = (DateTime.UtcNow - TimeSpan.FromMilliseconds(Environment.TickCount64)).Ticks;
+        if (Math.Abs(boot - _settings.NvidiaBootTicks) > TimeSpan.TicksPerMinute)
+        {
+            _settings.NvidiaBootTicks          = boot;
+            _settings.NvidiaBootMaxPerformance = now;
+        }
+        ShowRebootHint = now != _settings.NvidiaBootMaxPerformance;
     }
 
     // ── Power management mode (NVAPI PREFERRED_PSTATE) ───────────────────────
@@ -157,6 +187,10 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
 
     private readonly PowerPlanService _power = new();
     public bool IsLaptop { get; } = new PowerPlanService().HasBattery();
+
+    private System.Threading.Timer? _powerModeWatch;
+    private readonly object _powerModeLock = new();
+    private int _enforceSkips;
 
     // Every mode NVIDIA defines, in the app's order. Naming and values confirmed on hardware:
     // 0 is Adaptive (0.7.284 wrongly labelled it "Optimal power"), 2 is the driver default the
@@ -203,9 +237,8 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
     [ObservableProperty] private uint _powerModeBattery = NvapiService.PStateDriverManaged;
 
     /// <summary>
-    /// Reads the driver's CURRENT mode and shows it for whichever source the machine is on right
-    /// now. On a fresh install that is the machine's real state, not a value Systema invented —
-    /// the other source falls back to a saved choice if one exists, or to the same live value.
+    /// Fills the mode list and both dropdowns. On a laptop a saved choice always wins; the driver's
+    /// current mode only fills in a choice never made, which on a fresh install is the real state.
     /// </summary>
     private void LoadPowerModes()
     {
@@ -252,23 +285,28 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
         // re-applies it afterwards (the power-source watcher is laptop-only), so picking a mode
         // here simply sets it once and that is the end of it.
         //
-        // LAPTOP: two saved choices. Show the driver's value for the source we are ON, because
-        // that IS the live state, and the SAVED choice for the other, which cannot be observed
-        // right now. Reading `live` into both would overwrite the user's choice for the other
-        // power source every time this ran — including on every Re-detect.
+        // LAPTOP: the two SAVED choices are the truth. The driver's one value is a poor record of
+        // either, because Systema itself swaps it on every plug and unplug: at launch it can be the
+        // OTHER source's mode (shut down on battery, started plugged in), a driver update's reset,
+        // another app's change, or the fallback for a failed read. Showing it for the source we
+        // were on is how both dropdowns ended up on one mode and the user's choice got lost.
         if (!IsLaptop)
         {
             PowerModeAc = live;
         }
-        else if (onBattery)
-        {
-            PowerModeBattery = live;
-            PowerModeAc      = ParseSavedMode(_settings.NvidiaPowerModeAc, live);
-        }
         else
         {
-            PowerModeAc      = live;
-            PowerModeBattery = ParseSavedMode(_settings.NvidiaPowerModeBattery, live);
+            uint? savedAc      = SavedMode(_settings.NvidiaPowerModeAc);
+            uint? savedBattery = SavedMode(_settings.NvidiaPowerModeBattery);
+            PowerModeAc      = savedAc      ?? live;
+            PowerModeBattery = savedBattery ?? live;
+
+            // Before 0.7.369 only the dropdown you changed was saved. Fill in the other one while
+            // we're on its power source, where the driver's value is the best evidence of its state.
+            // On the saved source the driver just holds the mode Systema applied, which proves nothing.
+            bool onUnsavedSource = onBattery ? savedBattery is null : savedAc is null;
+            if (settingPresent && (savedAc is null) != (savedBattery is null) && onUnsavedSource)
+                SavePowerModes();
         }
 
         // Everything needed to action a "my NVIDIA app shows a different list" report without
@@ -281,38 +319,66 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
                   $"live={live} AC={PowerModeAc} battery={PowerModeBattery} onBattery={onBattery}");
     }
 
-    private static uint ParseSavedMode(string saved, uint fallback) =>
-        uint.TryParse(saved, out uint v) ? v : fallback;
+    /// <summary>The saved choice for one power source, or null when it was never made.</summary>
+    private static uint? SavedMode(string saved) => uint.TryParse(saved, out uint v) ? v : null;
 
     partial void OnPowerModeAcChanged(uint value)
     {
         if (_loading) return;
-        _settings.NvidiaPowerModeAc = value.ToString();
-        if (!IsLaptop || !_power.IsOnBattery())
-            Apply(_nvapi.SetPowerMode(value), "GPU power management mode");
+        lock (_powerModeLock)
+        {
+            SavePowerModes();
+            if (!IsLaptop || !_power.IsOnBattery())
+                Apply(_nvapi.SetPowerMode(value), "GPU power management mode");
+        }
     }
 
     partial void OnPowerModeBatteryChanged(uint value)
     {
         if (_loading) return;
-        _settings.NvidiaPowerModeBattery = value.ToString();
-        if (IsLaptop && _power.IsOnBattery())
-            Apply(_nvapi.SetPowerMode(value), "GPU power management mode");
+        lock (_powerModeLock)
+        {
+            SavePowerModes();
+            if (IsLaptop && _power.IsOnBattery())
+                Apply(_nvapi.SetPowerMode(value), "GPU power management mode");
+        }
+    }
+
+    // Both are saved together. The one not being changed shows the real state until it's chosen,
+    // and saving it now means there is always something to put back when the plug goes in or out.
+    private void SavePowerModes()
+    {
+        _settings.NvidiaPowerModeAc = PowerModeAc.ToString();
+        if (IsLaptop) _settings.NvidiaPowerModeBattery = PowerModeBattery.ToString();
     }
 
     /// <summary>
-    /// Applies the mode that matches the power source we just moved to. The driver holds one
-    /// global value, so "a different mode on battery" only exists because we swap it here.
+    /// Puts the saved mode for the power source we're on back into the driver when something else
+    /// changed it. The driver holds one global value, so "a different mode on battery" only exists
+    /// because Systema swaps it. A source the user never chose is left alone. Laptops only.
     /// </summary>
-    private void ApplyModeForCurrentPowerSource()
+    private void EnforceSavedPowerMode(bool fromPoll)
     {
         if (!IsNvidiaPresent) return;
-        uint want = (IsLaptop && _power.IsOnBattery()) ? PowerModeBattery : PowerModeAc;
-        if (_nvapi.GetPowerMode() == want) return;   // already right — don't churn the driver
+        lock (_powerModeLock)
+        {
+            if (fromPoll && _enforceSkips > 0) { _enforceSkips--; return; }
 
-        var r = _nvapi.SetPowerMode(want);
-        _log.Info("NvidiaGpuViewModel",
-                  $"Power source changed — applied pstate {want}: {r.Message}");
+            bool onBattery = _power.IsOnBattery();
+            uint? want = SavedMode(onBattery ? _settings.NvidiaPowerModeBattery : _settings.NvidiaPowerModeAc);
+            if (want is null) return;
+
+            // A failed read reports Optimal power, so only a real read proves it's already right.
+            uint live = _nvapi.GetPowerMode(out bool present, quiet: true);
+            if (present && live == want) return;
+
+            var r = _nvapi.SetPowerMode(want.Value);
+            _enforceSkips = r.Success ? 0 : 4;   // a broken driver is retried every 5 minutes, not every minute
+            string had = present ? $"pstate {live}" : "no readable pstate";
+            string msg = $"Driver had {had} on {(onBattery ? "battery" : "AC")}, put the saved pstate {want} back: {r.Message}";
+            if (r.Success) _log.Info("NvidiaGpuViewModel", msg);
+            else           _log.Warn("NvidiaGpuViewModel", msg);
+        }
     }
 
     partial void OnPowerSavingOnChanged(bool value)
@@ -321,17 +387,14 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
         PowerSavingDetected = value ? OnText : OffText;
         _settings.NvidiaGpuPreferMaxPerformance = !value;
         Apply(_service.SetPowerSaving(_adapters, on: value), "GPU power management");
+        UpdateRebootHint();
     }
 
     private void Apply(TweakResult result, string what)
     {
         StatusMessage = result.Message;
-        if (result.Success)
-        {
-            ShowRebootHint = true;
-            _log.Info("NvidiaGpuViewModel", $"Applied {what}: {result.Message}");
-        }
-        else _log.Warn("NvidiaGpuViewModel", $"Apply {what} failed: {result.Message}");
+        if (result.Success) _log.Info("NvidiaGpuViewModel", $"Applied {what}: {result.Message}");
+        else                _log.Warn("NvidiaGpuViewModel", $"Apply {what} failed: {result.Message}");
     }
 
     [RelayCommand]
@@ -343,6 +406,7 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
         finally { _loading = false; }
         _settings.NvidiaGpuPreferMaxPerformance = false;
         Apply(_service.RevertAll(_adapters), "Reset");
+        UpdateRebootHint();
     }
 
     [RelayCommand]
@@ -351,7 +415,6 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
         if (!IsNvidiaPresent) return;
         var r = _service.RevertAll(_adapters);
         LoadFromRegistry();
-        ShowRebootHint = true;
         _settings.NvidiaGpuPreferMaxPerformance = false;
         StatusMessage = r.Message;
         _log.Info("NvidiaGpuViewModel", $"Revert all: {r.Message}");
@@ -386,6 +449,15 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
     /// </summary>
     public async Task RefreshAsync()
     {
+        // Keeps GPU power management and its restart banner true to the registry, e.g. after Home's
+        // suggestion or the startup re-apply wrote it. A plain registry read, cheap enough every tick.
+        if (IsNvidiaPresent)
+        {
+            _loading = true;
+            try { ReadPowerSaving(); }
+            finally { _loading = false; }
+        }
+
         if (!IsFpsCapAvailable || _fpsRefreshing) return;
         _fpsRefreshing = true;
         try
@@ -565,6 +637,8 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
 
     public void Dispose()
     {
+        _powerModeWatch?.Dispose();
+        _powerModeWatch = null;
         if (_powerModeChanged != null)
         {
             Microsoft.Win32.SystemEvents.PowerModeChanged -= _powerModeChanged;

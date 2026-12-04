@@ -66,17 +66,18 @@ public class GameBoosterDetectionTests
     }
 
     [Fact]
-    public void SystemaNeverChangesTheGameProcessItself()
+    public void TheGameProcessIsOnlyChangedByRaiseGamePriority()
     {
         var src = Service();
 
-        // v0.7.281 raised the game's CPU, I/O, GPU and memory priority. Anti-cheat treats external
-        // manipulation of a protected game as tampering: Fortnite (EAC), BeamNG and Roblox all
-        // FORCE-CLOSED. That is intended behaviour on their side, not something a different API or
-        // access mask can work around, and no amount of boost is worth ending someone's session.
-        //
-        // A boost is SYSTEM-level only — power plan, indexing, network, notifications. If any of
-        // these reappear, that decision is being re-made without the crash reports that drove it.
+        // v0.7.281 raised the game's CPU, I/O, GPU and memory priority for every game. Anti-cheat
+        // treats external manipulation of a protected game as tampering: Fortnite (EAC), BeamNG and
+        // Roblox all FORCE-CLOSED, so 0.7.282 took it out. The user asked for it back on 2026-11-29
+        // as "Raise game priority": warned about on the card, aimed at the real game process(es)
+        // only (Core/GamePriorityRules.cs), never realtime. Off by default at first, on by default
+        // since 0.7.390 (the user's call). That option in GamePriorityService is the ONLY code that
+        // changes a game process; everything else a boost does stays system-level, so Game Boost's
+        // own code still never touches the game directly.
         Assert.DoesNotContain("BoostGameProcess", src);
         Assert.DoesNotContain("ReassertGameBoost", src);
         Assert.DoesNotContain("D3DKMTSetProcessSchedulingPriorityClass", src);
@@ -109,6 +110,48 @@ public class GameBoosterDetectionTests
                         "Memory priority is being set outside the search-indexer throttle. It must " +
                         "never be applied to a game process: anti-cheat force-closes the game.");
         }
+
+        // The one path to the game: the option (on by default since 0.7.390), asked of its rules.
+        Assert.Contains("OptionOn: _settings.GameBoosterRaiseGamePriority,", src);
+        Assert.Contains("GamePriorityRules.DecideSession(", src);
+        int raise = src.IndexOf("private void RaiseGamePriority(GameMatch match, string gameName)", StringComparison.Ordinal);
+        Assert.True(raise > 0);
+        for (int i = src.IndexOf("_gamePriority.Raise(", StringComparison.Ordinal); i >= 0;
+                 i = src.IndexOf("_gamePriority.Raise(", i + 1, StringComparison.Ordinal))
+            Assert.True(i > raise && i < raise + 3500, "_gamePriority.Raise is only called from RaiseGamePriority");
+
+        // Disk priority High is refused without "Increase scheduling priority" on (0xC0000061).
+        int privilege = src.IndexOf("EnablePrivilege(\"SeIncreaseBasePriorityPrivilege\")", raise, StringComparison.Ordinal);
+        int first     = src.IndexOf("_gamePriority.Raise(", raise, StringComparison.Ordinal);
+        Assert.True(privilege > raise && first > privilege);
+
+        string settings = File.ReadAllText(Path.Combine(RepoRoot(), "src", "Systema", "Services", "SettingsService.cs"));
+        Assert.Contains("ReadBool(nameof(GameBoosterRaiseGamePriority), defaultValue: true)", settings);
+    }
+
+    [Fact]
+    public void RaiseGamePriority_NeverRealtime_OnlyTheRulesPick_AndTheCardWarns()
+    {
+        string svc = File.ReadAllText(Path.Combine(RepoRoot(), "src", "Systema", "Services", "GamePriorityService.cs"));
+
+        // The highest below realtime, for every resource.
+        Assert.Contains("SetPriorityClass(h, HIGH_PRIORITY_CLASS)", svc);
+        Assert.Contains("private const int  D3DKMT_PRIORITY_HIGH              = 4;", svc);
+        Assert.Contains("SafeSetGpu(h, D3DKMT_PRIORITY_HIGH)", svc);
+        Assert.Contains("private const int  IO_PRIORITY_HIGH                  = 3;", svc);
+        Assert.DoesNotContain("REALTIME_PRIORITY_CLASS", svc);
+        Assert.DoesNotContain("SetPriorityClass(h, 0x100", svc);
+        Assert.DoesNotContain("SafeSetGpu(h, 5)", svc);
+
+        // Which processes: only what the rules say, and the originals are put back.
+        Assert.Contains("GamePriorityRules.DecideProcess(new GameProcessFacts(", svc);
+        Assert.Contains("_raised[pid] = original;   // recorded before anything changes", svc);
+        Assert.Contains("SetPriorityClass(h, o.CpuClass);", svc);
+
+        string view = File.ReadAllText(Path.Combine(RepoRoot(), "src", "Systema", "Views", "GameBoosterView.xaml"));
+        Assert.Contains("Header=\"Raise game priority\"", view);
+        Assert.Contains("This may cause some games to misbehave or shut down in rare cases", view);
+        Assert.Contains("IsChecked=\"{Binding RaiseGamePriority, Mode=TwoWay}\"", view);
     }
 
 

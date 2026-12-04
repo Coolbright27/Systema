@@ -161,7 +161,8 @@ public class IntelGpuService
                     // This keeps phantom/discrete adapters out of the panel entirely.
                     if (presentSubs.Count > 0 && !presentSubs.Contains(sub))
                     {
-                        _log.Info("IntelGpuService", $"Skipping non-present/dedicated Intel adapter {sub}: '{driverDesc}'");
+                        // Detection runs every 30 s while Home is open: say it once, then on change.
+                        _log.InfoWhenChanged("IntelGpuService", $"intel-adapter-{sub}", $"Skipping non-present/dedicated Intel adapter {sub}: '{driverDesc}'");
                         continue;
                     }
 
@@ -177,7 +178,7 @@ public class IntelGpuService
                         ProviderName = providerName,
                         IsActive = isActive
                     });
-                    _log.Info("IntelGpuService", $"Intel adapter detected at {sub}: '{driverDesc}'{(isActive ? " [ACTIVE iGPU]" : "")}");
+                    _log.InfoWhenChanged("IntelGpuService", $"intel-adapter-{sub}", $"Intel adapter detected at {sub}: '{driverDesc}'{(isActive ? " [ACTIVE iGPU]" : "")}");
                 }
                 catch (Exception ex)
                 {
@@ -205,7 +206,7 @@ public class IntelGpuService
         }
 
         if (result.Count == 0)
-            _log.Info("IntelGpuService", "No Intel display adapter found — Intel panel will stay hidden.");
+            _log.InfoWhenChanged("IntelGpuService", "intel-none", "No Intel display adapter found — Intel panel will stay hidden.");
         return result;
     }
 
@@ -237,7 +238,7 @@ public class IntelGpuService
                 // non-zero PCI bus; the integrated GPU is always PCI bus 0).
                 if (!IsIntegratedLocation(dev.GetValue("LocationInformation") as string))
                 {
-                    _log.Info("IntelGpuService", $"Skipping DEDICATED Intel GPU '{name}' (not bus 0): {pnp}");
+                    _log.InfoWhenChanged("IntelGpuService", $"intel-present-{pnp}", $"Skipping DEDICATED Intel GPU '{name}' (not bus 0): {pnp}");
                     continue;
                 }
 
@@ -248,7 +249,7 @@ public class IntelGpuService
                     if (sub.Length == 4 && sub.All(char.IsDigit))
                     {
                         subs.Add(sub);
-                        _log.Info("IntelGpuService", $"Present integrated Intel GPU '{name}' → adapter subkey {sub} (pnp {pnp})");
+                        _log.InfoWhenChanged("IntelGpuService", $"intel-present-{pnp}", $"Present integrated Intel GPU '{name}' → adapter subkey {sub} (pnp {pnp})");
                     }
                 }
             }

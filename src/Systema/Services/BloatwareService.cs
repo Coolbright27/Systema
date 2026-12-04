@@ -88,9 +88,11 @@ public class BloatwareService
             "Movies & TV",
             "Microsoft's video player. VLC or another free player is a great replacement."),
 
-        new(["Microsoft.ZuneMusic"],
-            "Groove Music",
-            "Microsoft's music player — discontinued. Spotify or similar is recommended."),
+        // Windows 11's Media Player: the package kept Groove Music's old name. It was listed here as
+        // "Groove Music, discontinued", so removing it took away the default player (audit #39).
+        new([AppCleanupRules.MediaPlayerPackage],
+            "Media Player",
+            "Windows' built-in music and video player. Without it you have no default player until you install another one."),
 
         new(["Microsoft.People"],
             "People",
@@ -102,7 +104,7 @@ public class BloatwareService
 
         new(["Clipchamp.Clipchamp"],
             "Clipchamp",
-            "Microsoft's video editor. Large download — safe to remove if you don't edit video."),
+            "Microsoft's video editor. It's a large app, and safe to remove if you don't edit video."),
 
         new(["MicrosoftCorporationII.QuickAssist"],
             "Quick Assist",
@@ -116,9 +118,11 @@ public class BloatwareService
             "Power Automate",
             "An advanced automation tool for power users. Safe to remove if unused."),
 
-        new(["MSTeams"],
-            "Microsoft Teams (pre-installed)",
-            "The consumer version of Teams pre-pinned by Windows. Removable if unused."),
+        // "MSTeams" is the Teams app for work and school accounts, not the consumer one it was
+        // described as (audit #39).
+        new([AppCleanupRules.WorkTeamsPackage],
+            "Microsoft Teams (work or school)",
+            "The Teams app for work and school accounts. Only remove it if you don't use Teams."),
     ];
 
     // ── Scan ─────────────────────────────────────────────────────────────────
@@ -145,10 +149,12 @@ public class BloatwareService
             if (matchedPkg == null) continue;
             if (!seenNames.Add(entry.DisplayName)) continue; // deduplicate
 
+            // An app "Select all" leaves out says so (Core/AppCleanupRules.cs).
+            bool leftOut = AppCleanupRules.ForSelectAll(matchedPkg).Action == SelectAllAction.LeaveOut;
             found.Add(new BloatwareEntry
             {
                 DisplayName = entry.DisplayName,
-                Description = entry.Description,
+                Description = leftOut ? $"{entry.Description} {AppCleanupRules.LeftOutNote}" : entry.Description,
                 PackageName = matchedPkg,       // the one actually installed
                 IsInstalled = true,
                 IsSelected  = false,

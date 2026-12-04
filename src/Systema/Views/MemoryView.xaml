@@ -241,6 +241,13 @@
                             <Run Text="{Binding HighImpactNames, Mode=OneWay}" Foreground="{DynamicResource TextPrimaryBrush}"/>
                             <Run Text=". You can still open them anytime."/>
                         </TextBlock>
+                        <!-- Core/StartupRules.cs: apps that keep files synced or backed up stay on. -->
+                        <TextBlock Style="{StaticResource CardNote}"
+                                   Visibility="{Binding HasKeptOnApps, Converter={StaticResource BoolToVis}}">
+                            <Run Text="Left on so your files keep syncing: "/>
+                            <Run Text="{Binding KeptOnNames, Mode=OneWay}" Foreground="{DynamicResource TextPrimaryBrush}"/>
+                            <Run Text=". You can still turn them off in the list below."/>
+                        </TextBlock>
                     </StackPanel>
                 </ctl:SettingsCard.Description>
                 <Button Content="Turn them all off" Command="{Binding DisableHeavyStartupCommand}"

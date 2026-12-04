@@ -6,10 +6,16 @@
 //
 //   1. GATES — stop here, nap nothing (first gate that stops wins):
 //        Systema itself · busy app kept awake · mid brief wake · already napped ·
-//        skip rules (SkipRules.cs) · just woken (5 s cooldown)
+//        skip rules (SkipRules.cs) · just woken (5 s cooldown) · naps with its app
 //
 //   2. NAP TRIGGERS — the first that applies decides (order is load-bearing):
 //        Minimized / hidden → Tray → Background (unfocused) → Idle (≈0% CPU) → Known waster
+//
+//   WHOLE APPS (0.7.397). Whichever trigger naps a process naps its whole app with it: the app's
+//   top process and everything under it (TaskSleep/AppGroups.cs, NapWholeApp). Idle is asked of
+//   the whole app, and an app's windowless processes wait for its window's nap ("naps with its
+//   app"). Before, only minimized, hidden and tray naps took the app, from the window down, and
+//   the rest went one process at a time, so apps were often left half napped.
 //
 //      Each trigger says:
 //        AppliesTo  is this process in its situation right now?
@@ -36,6 +42,7 @@
 using System.Diagnostics;
 using Systema.Core;
 using Systema.Models;
+using Systema.Services.TaskSleep;
 
 namespace Systema.Services;
 
@@ -46,14 +53,16 @@ public sealed partial class TaskSleepService
         TaskSleepSettings S,
         Dictionary<string, TaskSleepAppRule> Rules,
         Process[] All,
-        Dictionary<int, int> ParentMap,
+        Dictionary<int, Process> ById,
+        AppGroups Apps,               // which app each process belongs to (TaskSleep/AppGroups.cs)
         Dictionary<int, double> CpuMap,
         HashSet<int> ProtectedPids,
         HashSet<int> AudioPids,
         HashSet<int> MinimizedPids,   // minimized AND fully-covered (hidden) windows
         HashSet<int> HiddenPids,
         HashSet<int> TrayPids,
-        HashSet<int> BusyAwakePids);
+        HashSet<int> BusyAwakePids,
+        HashSet<int> WindowApps);     // every process of an app whose window is minimized, hidden or in the tray
 
     // ── 1. Gates ─────────────────────────────────────────────────────────────
 
@@ -108,6 +117,17 @@ public sealed partial class TaskSleepService
         // Just woken: don't re-nap for 5 s.
         new("Just woken (5 s cooldown)", (_, p) =>
             TryState(p.Id, out var st) && st.RestoredAt is { } rt && (DateTime.UtcNow - rt).TotalMilliseconds < 5_000),
+
+        // Part of an app whose window is minimized, hidden or in the tray, without a window of its
+        // own: it naps when that window's rule naps the whole app, all at once. It used to nap on
+        // its own clock instead (unused or idle), so the app went down a few processes at a time,
+        // and stayed half napped whenever the window was kept awake for being busy or playing sound.
+        new("Naps with its app", (c, p) =>
+        {
+            if (!c.WindowApps.Contains(p.Id) || c.MinimizedPids.Contains(p.Id) || c.TrayPids.Contains(p.Id)) return false;
+            StateFor(p.Id).SkipReason = "Naps with its app";
+            return true;
+        }),
     };
 
     // ── 2. Nap triggers ──────────────────────────────────────────────────────
@@ -223,10 +243,19 @@ public sealed partial class TaskSleepService
         AddEvent(proc.ProcessName, proc.Id,
             isHidden ? "Hidden Nap"                  : "Minimize Nap",
             isHidden ? "hidden behind other windows" : "app minimized");
-        // Nap the whole tree as a unit (renderers/helpers too, not just the window owner); the
+        // The whole app goes down as a unit (renderers/helpers too, not just the window owner); the
         // full-app wake sweep brings it all back together when the window returns.
-        NapChildProcesses(proc.Id, c.All, c.ParentMap, c.ProtectedPids, c.AudioPids, c.S, c.Rules);
+        NapWholeApp(c, proc, maxThrottle: true);
     }
+
+    /// <summary>
+    /// Naps the rest of <paramref name="owner"/>'s app with it, whichever rule napped the owner: the
+    /// app's top process and every process under it (TaskSleep/AppGroups.cs), in this same pass.
+    /// Minimized, hidden and tray naps did this before 0.7.397, and only from the window's process
+    /// down; unused, idle and known-waster naps took one process at a time.
+    /// </summary>
+    private void NapWholeApp(NapTickContext c, Process owner, bool maxThrottle) =>
+        NapAppProcesses(c.Apps.AppOf(owner.Id), owner.Id, c.ById, c.ProtectedPids, c.AudioPids, c.S, c.Rules, maxThrottle);
 
     private void NapTray(NapTickContext c, Process proc)
     {
@@ -241,7 +270,7 @@ public sealed partial class TaskSleepService
         _trayBriefWakeEndAt.Remove(proc.Id);
         StateFor(proc.Id).NapSince ??= DateTime.UtcNow;   // deep-sleep timer
         AddEvent(proc.ProcessName, proc.Id, "Tray Nap", "no visible window");
-        NapChildProcesses(proc.Id, c.All, c.ParentMap, c.ProtectedPids, c.AudioPids, c.S, c.Rules);
+        NapWholeApp(c, proc, maxThrottle: true);
     }
 
     private TriggerWait BackgroundWait(NapTickContext c, Process p)
@@ -267,11 +296,15 @@ public sealed partial class TaskSleepService
         MarkNap(proc.Id, NapReason.Background);
         int mins = (int)((DateTime.UtcNow - lastFg).TotalMinutes);
         AddEvent(proc.ProcessName, proc.Id, "Background Nap", $"unfocused {mins}m — CPU {bgCpu:F1}%");
+        NapWholeApp(c, proc, maxThrottle: false);
     }
 
+    // Idle means the whole app is idle (0.7.397): all its processes together under the threshold.
+    // Asked of one process, an app's idle helpers napped while the rest of it was working, and the
+    // working part then waited on helpers running at the nap cap.
     private TriggerWait IdleWait(NapTickContext c, Process p)
     {
-        c.CpuMap.TryGetValue(p.Id, out double idleCpu);
+        double idleCpu = c.Apps.CpuOf(p.Id, c.CpuMap);
         if (idleCpu >= c.S.IdleNapCpuThreshold)
         {
             if (TryState(p.Id, out var busySt)) busySt.IdleSince = null;   // not idle: restart the clock
@@ -285,14 +318,15 @@ public sealed partial class TaskSleepService
 
     private void NapIdle(NapTickContext c, Process proc)
     {
-        c.CpuMap.TryGetValue(proc.Id, out double idleCpu);
+        double idleCpu = c.Apps.CpuOf(proc.Id, c.CpuMap);
         StateFor(proc.Id).IdleSince = null;
         if (!TryThrottle(proc, c.S, c.Rules)) return;
 
         StateFor(proc.Id).ThrottledAt   = DateTime.UtcNow;
         StateFor(proc.Id).CpuAtThrottle = idleCpu;
         MarkNap(proc.Id, NapReason.Idle);
-        AddEvent(proc.ProcessName, proc.Id, "Idle Nap", $"CPU {idleCpu:F2}% for 2+ min");
+        AddEvent(proc.ProcessName, proc.Id, "Idle Nap", $"the app at CPU {idleCpu:F2}% for 2+ min");
+        NapWholeApp(c, proc, maxThrottle: false);
     }
 
     private TriggerWait KnownWasterWait(NapTickContext c, Process p)
@@ -326,5 +360,6 @@ public sealed partial class TaskSleepService
         double agCpu = st.LastCpuPercent ?? 0;
         st.CpuAtThrottle = agCpu;
         AddEvent(proc.ProcessName, proc.Id, "Napping", $"background waster — CPU {agCpu:F1}%");
+        NapWholeApp(c, proc, maxThrottle: false);
     }
 }

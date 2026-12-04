@@ -5,17 +5,18 @@ namespace Systema.Core.Converters;
 
 /// <summary>
 /// Picker values in words, the way Windows Settings writes them ("30 seconds", "5 minutes",
-/// "1 hour", "3%", "2 apps"), so a dropdown needs no separate unit label beside it.
+/// "1 hour", "3%", "2 apps", "512 KB/s"), so a dropdown needs no separate unit label beside it.
 /// </summary>
 public static class UnitLabels
 {
-    /// <param name="unit">"seconds", "minutes", "percent" or "apps".</param>
+    /// <param name="unit">"seconds", "minutes", "percent", "apps" or "speed" (KB/s).</param>
     public static string Format(int value, string? unit) => unit switch
     {
         "seconds" => Seconds(value),
         "minutes" => Minutes(value),
         "percent" => $"{value}%",
         "apps"    => value == 1 ? "1 app" : $"{value} apps",
+        "speed"   => $"{value} KB/s",
         _         => value.ToString(CultureInfo.CurrentCulture),
     };
 

@@ -114,6 +114,17 @@ public sealed class HeartbeatService : IDisposable
         int self = Process.GetCurrentProcess().Id;
         try
         {
+            // Before killing it, ask the unresponsive copy to lift its CPU caps: one left behind by
+            // a killed Systema can never be lifted, so its napped apps would stay at ~1% until they
+            // restart. Its listener has its own thread, so a hung window doesn't stop it answering.
+            if (Process.GetProcessesByName("Systema").Any(p => { using (p) return p.Id != self; }))
+            {
+                bool released = Systema.Core.NapReleaseSignal.RequestAndWait(TimeSpan.FromSeconds(4));
+                _log.Info("Heartbeat", released
+                    ? "Unresponsive copy lifted its CPU caps; closing it"
+                    : "Unresponsive copy didn't answer the release request (or predates it); closing it");
+            }
+
             foreach (var p in Process.GetProcessesByName("Systema"))
             {
                 try

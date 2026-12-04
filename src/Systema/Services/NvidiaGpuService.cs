@@ -393,25 +393,46 @@ public class NvidiaGpuService
         return TweakResult.Ok("NVIDIA video encoding is off. Apps will use your other GPU to encode.");
     }
 
-    /// <summary>Re-enable NVENC by restoring the encoder DLLs to their original names.</summary>
+    /// <summary>
+    /// Re-enable NVENC by restoring the encoder DLLs to their original names.
+    /// <para>
+    /// When a driver update has already put a fresh encoder DLL back next to Systema's renamed
+    /// copy, the fresh one matches the installed driver and the .off copy is the OLD one. That
+    /// stale copy is deleted instead of moved back: moving it used to overwrite the new driver's
+    /// DLL with the old version.
+    /// </para>
+    /// </summary>
     public static TweakResult EnableNvenc()
     {
         int done = 0;
-        if (File.Exists(NvEnc64Off))
+        foreach (var (active, off) in new[] { (NvEnc64, NvEnc64Off), (NvEnc32, NvEnc32Off) })
         {
-            var r = RenameDll(NvEnc64Off, NvEnc64);
-            if (!r.Success) return r;
-            done++;
-        }
-        if (File.Exists(NvEnc32Off))
-        {
-            var r = RenameDll(NvEnc32Off, NvEnc32);
+            if (!File.Exists(off)) continue;
+            var r = File.Exists(active) ? DeleteStaleDll(off) : RenameDll(off, active);
             if (!r.Success) return r;
             done++;
         }
         if (done == 0) return TweakResult.Ok("NVIDIA encoding was already on.");
-        _log.Info("NvidiaGpuService", $"NVENC re-enabled ({done} DLL(s) restored).");
+        _log.Info("NvidiaGpuService", $"NVENC re-enabled ({done} DLL(s) restored or tidied).");
         return TweakResult.Ok("NVIDIA video encoding is back on.");
+    }
+
+    /// <summary>Deletes a renamed encoder DLL that a driver update has already replaced.</summary>
+    private static TweakResult DeleteStaleDll(string path)
+    {
+        try
+        {
+            RunCmd("takeown", $"/f \"{path}\"");
+            RunCmd("icacls", $"\"{path}\" /grant *S-1-5-32-544:F");
+            File.Delete(path);
+            _log.Info("NvidiaGpuService", $"Removed stale {Path.GetFileName(path)}: the driver already has a newer encoder DLL in place.");
+            return TweakResult.Ok($"Removed {Path.GetFileName(path)}");
+        }
+        catch (Exception ex)
+        {
+            _log.Warn("NvidiaGpuService", $"Removing stale {path} failed: {ex.Message}");
+            return TweakResult.Fail($"Could not remove {Path.GetFileName(path)}: {ex.Message}");
+        }
     }
 
     private static TweakResult RenameDll(string from, string to)

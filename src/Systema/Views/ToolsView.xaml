@@ -89,11 +89,14 @@
                 <ctl:SettingsCard.Description>
                     <StackPanel>
                         <TextBlock Style="{StaticResource CardDescription}">
-                            Blocks Windows Insider Program builds and monthly preview cumulative
-                            updates from appearing in Windows Update, including the optional-updates
-                            section. Regular security, quality, and feature updates continue to
-                            install normally.
+                            Stops Windows receiving preview updates: the optional monthly previews and early
+                            feature rollouts, and Windows Insider builds. It uses Windows' own settings for this
+                            ("Enable optional updates" and "Manage preview builds", both off). Security, quality and
+                            feature updates still install as normal. Before changing anything, Systema makes a
+                            restore point and keeps it, and turning this off puts back exactly what you had.
                         </TextBlock>
+                        <TextBlock Style="{StaticResource CardNote}"
+                                   Text="While it's on, Windows Update says some settings are managed by your organization. That's how Windows shows these settings, not someone else controlling your PC."/>
 
                         <!-- Status indicator -->
                         <TextBlock>
@@ -110,6 +113,16 @@
                                 </Style>
                             </TextBlock.Style>
                         </TextBlock>
+
+                        <!-- The restore point kept from before (WindowsUpdateTweaksService.KeptRestorePointText) -->
+                        <TextBlock Style="{StaticResource CardNote}"
+                                   Text="{Binding PreviewRestorePointNote, Mode=OneWay}"
+                                   Visibility="{Binding HasPreviewRestorePointNote, Converter={StaticResource BoolToVis}}"/>
+
+                        <!-- A failed repair: why, and that Systema tries again (Core/TweakRepairRules.cs) -->
+                        <TextBlock Style="{StaticResource CardNoteWarn}"
+                                   Text="{Binding PreviewRepairNote, Mode=OneWay}"
+                                   Visibility="{Binding HasPreviewRepairNote, Converter={StaticResource BoolToVis}}"/>
 
                         <!-- Loading indicator -->
                         <StackPanel Orientation="Horizontal" Margin="0,6,0,0"
@@ -132,15 +145,36 @@
                 <ctl:SettingsCard.Description>
                     <StackPanel>
                         <TextBlock Style="{StaticResource CardDescription}">
-                            Switch to faster, more private DNS servers. Cloudflare (1.1.1.1) is recommended for most users.
+                            Switch to faster, more private DNS servers, for both IPv4 and IPv6, so every lookup uses the one you pick.
+                            Cloudflare (1.1.1.1) is recommended for most people. Lookups are encrypted (DNS over HTTPS) wherever Windows
+                            supports the provider. Only your real network adapters are changed, never a VPN. On a network that needs its
+                            own DNS, like a hotel login page, a Pi-hole or an office network, Windows uses that network's DNS while you're on it.
                             Use "Reset to DHCP" to return to your provider's default.
                         </TextBlock>
 
-                        <!-- Current DNS display -->
-                        <TextBlock Style="{StaticResource CardNote}">
-                            <Run Text="Current DNS: "/><Run Text="{Binding CurrentDns, Mode=OneWay}"
-                                                            Foreground="{DynamicResource AccentBlueBrush}" FontWeight="SemiBold"/>
-                        </TextBlock>
+                        <!-- What's in use, per family, the way Windows Settings lists an adapter's DNS -->
+                        <TextBlock Style="{StaticResource CardNote}" Margin="0,10,0,0"
+                                   Text="{Binding CurrentDnsAdapter, Mode=OneWay}"/>
+                        <Grid Margin="0,2,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0" Grid.Column="0" Style="{StaticResource CardNote}" Margin="0,4,16,0"
+                                       Text="IPv4 DNS servers"/>
+                            <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource CardNote}" Margin="0,4,0,0"
+                                       Text="{Binding CurrentDnsV4, Mode=OneWay}"
+                                       Foreground="{DynamicResource AccentBlueBrush}" FontWeight="SemiBold"/>
+                            <TextBlock Grid.Row="1" Grid.Column="0" Style="{StaticResource CardNote}" Margin="0,4,16,0"
+                                       Text="IPv6 DNS servers"/>
+                            <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource CardNote}" Margin="0,4,0,0"
+                                       Text="{Binding CurrentDnsV6, Mode=OneWay}"
+                                       Foreground="{DynamicResource AccentBlueBrush}" FontWeight="SemiBold"/>
+                        </Grid>
 
                         <!-- Profile picker + buttons, grayed out under Auto-Pilot -->
                         <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
@@ -162,6 +196,10 @@
                                     Style="{StaticResource ResetDnsButtonStyle}"
                                     ToolTipService.ShowOnDisabled="True"/>
                         </StackPanel>
+
+                        <!-- What the picked choice sets: both families' servers, and whether it's encrypted -->
+                        <TextBlock Style="{StaticResource CardNote}" Margin="0,8,0,0"
+                                   Text="{Binding SelectedDnsSummary, Mode=OneWay}"/>
 
                         <!-- Loading indicator -->
                         <StackPanel Orientation="Horizontal"
@@ -190,9 +228,20 @@
                             is not busy. Sleeping cores also sit in their lowest power state
                             instead of idling high. On chips with performance and efficiency
                             cores it parks the power-hungry ones first and keeps an efficiency
-                            core free, so light work stays on the cheap cores. Everything comes
-                            straight back the moment you need it. Re-applied at every boot, every
-                            app start, and whenever your power plan changes.
+                            core free, so light work stays on the cheap cores. When work arrives,
+                            every sleeping core wakes at once, and they only go back to sleep
+                            gradually once things are quiet again. Plugged in, the CPU also speeds
+                            up faster than with Windows' own setting, and on battery it leans a
+                            little toward saving power. Re-applied at every boot, every
+                            app start, and whenever your power plan changes. Turning it off puts
+                            back every power plan it changed.
+                        </TextBlock>
+                        <TextBlock Style="{StaticResource CardDescription}" Margin="0,6,0,0">
+                            High Performance and Ultimate Performance are never slowed down. While
+                            this is on, Systema keeps both of those plans at their best performance
+                            instead: every core awake, clocks never lowered and full boost. That also
+                            fixes them if an older version of this setting slowed them down, and
+                            keeps them that way.
                         </TextBlock>
 
                         <!-- Status indicator -->
@@ -299,6 +348,10 @@
                             </TextBlock.Style>
                         </TextBlock>
 
+                        <TextBlock Style="{StaticResource CardNoteWarn}"
+                                   Text="{Binding SuggestionsRepairNote, Mode=OneWay}"
+                                   Visibility="{Binding HasSuggestionsRepairNote, Converter={StaticResource BoolToVis}}"/>
+
                         <StackPanel Orientation="Horizontal" Margin="0,6,0,0"
                                     Visibility="{Binding IsSuggestionsLoading, Converter={StaticResource BoolToVis}}">
                             <ProgressBar IsIndeterminate="True" Width="160" Height="4"
@@ -337,6 +390,10 @@
                                 </Style>
                             </TextBlock.Style>
                         </TextBlock>
+
+                        <TextBlock Style="{StaticResource CardNoteWarn}"
+                                   Text="{Binding WebSearchRepairNote, Mode=OneWay}"
+                                   Visibility="{Binding HasWebSearchRepairNote, Converter={StaticResource BoolToVis}}"/>
 
                         <StackPanel Orientation="Horizontal" Margin="0,6,0,0"
                                     Visibility="{Binding IsWebSearchLoading, Converter={StaticResource BoolToVis}}">

@@ -1,321 +1,182 @@
 // ════════════════════════════════════════════════════════════════════════════
 // WindowsUpdateTweaksTests.cs
 //
-// Tests for WindowsUpdateTweaksService logic.
-//
-// The service writes/removes four HKLM policy registry values to block Windows
-// preview/insider builds. All tests here are pure — they test the evaluation
-// logic and the auto-heal guard condition without touching the real registry,
-// so they run safely in any CI or sandbox environment without admin rights.
+// "Block preview updates" (0.7.393). The user: "make it actually stop preview updates (safely and
+// create a restore point which it KEEPS and which can be undone since this has broken windows
+// before)". It now writes only what Windows' own policy files define (WindowsUpdate.admx, read on
+// the dev PC): "Enable optional updates" off (SetAllowOptionalContent = 0, "Don't receive optional
+// updates"), "Manage preview builds" off (ManagePreviewBuildsPolicyValue = 1), and "Get the latest
+// updates" off. Before, it wrote a bare AllowOptionalContent = 0, the policy's drop-down without its
+// switch, which never stopped the monthly previews; an even older version added Windows Update for
+// Business deferral values to force it, which broke Windows Update (0x80004002).
 //
 // RELATED FILES
-//   Services/WindowsUpdateTweaksService.cs  — service under test
-//   ViewModels/ToolsViewModel.cs            — consumes the service; auto-heal guard fix
+//   Services/WindowsUpdateTweaksService.cs  — the block
+//   Core/PreviewBlockRules.cs               — restore point first, Insider PCs, old leftovers
 // ════════════════════════════════════════════════════════════════════════════
 
+using System.IO;
+using System.Text.RegularExpressions;
+using Systema.Core;
 using Systema.Services;
+using static Systema.Services.SystemStabilityService;
 
 namespace Systema.Tests;
 
 public class WindowsUpdateTweaksTests
 {
-    // ══════════════════════════════════════════════════════════════════════════
-    // 1. EvaluateBlockState — pure registry-value evaluation logic
-    //    All four values must be present with exact values for the block to be
-    //    considered fully applied. Any missing or wrong value → not blocked.
-    // ══════════════════════════════════════════════════════════════════════════
+    private static string Src(params string[] parts)
+    {
+        string dir = AppContext.BaseDirectory;
+        while (!Directory.Exists(Path.Combine(dir, "src", "Systema"))) dir = Directory.GetParent(dir)!.FullName;
+        return File.ReadAllText(Path.Combine(new[] { dir, "src", "Systema" }.Concat(parts).ToArray())).Replace("\r\n", "\n");
+    }
+
+    private static string Body(string src, string signature)
+    {
+        int start = src.IndexOf(signature, StringComparison.Ordinal);
+        Assert.True(start >= 0, $"{signature} not found");
+        int open = src.IndexOf('{', start), depth = 0;
+        for (int i = open; i < src.Length; i++)
+        {
+            if (src[i] == '{') depth++;
+            else if (src[i] == '}' && --depth == 0) return src[open..(i + 1)];
+        }
+        throw new InvalidOperationException($"unbalanced braces after {signature}");
+    }
+
+    private static string Service => Src("Services", "WindowsUpdateTweaksService.cs");
+
+    // ── What it writes: Windows' own settings, nothing else ─────────────────
 
     [Fact]
-    public void AllFourCorrect_ReturnsTrue()
+    public void ItWritesWindowsOwnSettings()
     {
-        // Exactly the values BlockPreviewUpdatesAsync writes.
-        Assert.True(WindowsUpdateTweaksService.EvaluateBlockState(
-            manage:    (object)1,   // ManagePreviewBuilds = 1
-            policyVal: (object)0,   // ManagePreviewBuildsPolicyValue = 0
-            branch:    (object)16,  // BranchReadinessLevel = 16
-            optional:  (object)0)); // AllowOptionalContent = 0
+        Assert.Equal(("SetAllowOptionalContent", (object)0),        (WindowsUpdateTweaksService.OptionalUpdatesOff.Name, WindowsUpdateTweaksService.OptionalUpdatesOff.Value));
+        Assert.Equal(("ManagePreviewBuildsPolicyValue", (object)1), (WindowsUpdateTweaksService.PreviewBuildsOff.Name,   WindowsUpdateTweaksService.PreviewBuildsOff.Value));
+        Assert.Equal(("IsContinuousInnovationOptedIn", (object)0),  (WindowsUpdateTweaksService.LatestUpdatesOff.Name,   WindowsUpdateTweaksService.LatestUpdatesOff.Value));
+        Assert.True(WindowsUpdateTweaksService.PreviewBuildsOff.IsSystemas(0));   // the old block's 0 is still Systema's
+        Assert.All(WindowsUpdateTweaksService.AllValues, v => Assert.Null(v.WindowsDefault));   // no record: removed
+    }
+
+    // These broke Windows Update on non-managed PCs (0x80004002): never written, by any path.
+    [Theory]
+    [InlineData("DeferQualityUpdates")]
+    [InlineData("DeferQualityUpdatesPeriodInDays")]
+    [InlineData("DeferFeatureUpdates")]
+    [InlineData("DeferFeatureUpdatesPeriodInDays")]
+    [InlineData("PauseQualityUpdates")]
+    [InlineData("PauseFeatureUpdates")]
+    [InlineData("BranchReadinessLevel")]
+    [InlineData("AllowOptionalContent")]   // the bare drop-down, without its switch
+    public void NeverWrites(string value)
+    {
+        Assert.DoesNotMatch(new Regex($@"SetValue\s*\(\s*""{value}"""), Service);
+        Assert.DoesNotContain(WindowsUpdateTweaksService.AllValues, v => v.Name == value);
+    }
+
+    // Policies Systema didn't write are an organization's or the user's: never deleted wholesale.
+    [Fact]
+    public void ItNeverDeletesPoliciesThatArentSystemas()
+    {
+        Assert.DoesNotContain("ScrubLegacyWufbPolicyKeys", Service);
+        Assert.DoesNotContain("DisableWindowsUpdateAccess", Service);
+        Assert.DoesNotMatch(new Regex(@"DeleteValue\s*\(\s*""(Defer|Pause)"), Service);
+        Assert.Equal(new[] { ("ManagePreviewBuilds", 1), ("BranchReadinessLevel", 16), ("AllowOptionalContent", 0) },
+                     WindowsUpdateTweaksService.OldBlockValues);
+    }
+
+    // ── A restore point first, kept ─────────────────────────────────────────
+
+    [Fact]
+    public void RestorePointRules_AreInThisOrder() =>
+        Assert.Equal(new[] { "A restore point from before it is kept", "Windows made a restore point just now",
+                             "Windows made one in the last 24 hours", "No restore point to go back to" },
+                     PreviewBlockRules.RestorePointRuleNames);
+
+    [Theory]
+    [InlineData(true,  null,              "UseKept")]
+    [InlineData(false, "Created",         "KeepNewOne")]
+    [InlineData(false, "AlreadyOneToday", "KeepTodaysOne")]   // made before this change, so it still undoes it
+    [InlineData(false, "NotMade",         "DontBlock")]       // System Protection off
+    [InlineData(false, "Refused",         "DontBlock")]
+    public void RestorePointRules_Decide(bool kept, string? asked, string action)
+    {
+        RestorePointOutcome? outcome = asked == null ? null : Enum.Parse<RestorePointOutcome>(asked);
+        Assert.Equal(action, PreviewBlockRules.DecideRestorePoint(new PreviewRestorePointFacts(kept, outcome)).Action.ToString());
     }
 
     [Fact]
-    public void MissingManagePreviewBuilds_ReturnsFalse()
+    public void NothingIsWritten_UntilThereIsARestorePoint()
     {
-        Assert.False(WindowsUpdateTweaksService.EvaluateBlockState(
-            manage:    null,
-            policyVal: (object)0,
-            branch:    (object)16,
-            optional:  (object)0));
+        string block = Body(Service, "public async Task<TweakResult> BlockPreviewUpdatesAsync()");
+        int decide = block.IndexOf("PreviewBlockRules.DecideRestorePoint(", StringComparison.Ordinal);
+        int stop   = block.IndexOf("if (point.Action == PreviewRestorePointAction.DontBlock)", StringComparison.Ordinal);
+        int write  = block.IndexOf("await Task.Run(WriteBlock)", StringComparison.Ordinal);
+        Assert.True(decide > 0 && stop > decide && write > stop, "the restore point is decided, and a missing one stops it, before any write");
+        Assert.Contains("CreateForChangeAsync(RestorePointDescription)", block);
+        Assert.Contains("PreviewBlockRestorePoint = FormatKept(newPoint)", block);   // kept
     }
 
     [Fact]
-    public void MissingManagePreviewBuildsPolicyValue_ReturnsFalse()
+    public void TheKeptRestorePoint_IsRemembered_AndNamedOnTheCard()
     {
-        Assert.False(WindowsUpdateTweaksService.EvaluateBlockState(
-            manage:    (object)1,
-            policyVal: null,
-            branch:    (object)16,
-            optional:  (object)0));
+        var p = new RestorePointStamp(42, new DateTime(2026, 11, 30, 15, 42, 0, DateTimeKind.Local));
+        Assert.Equal(p, WindowsUpdateTweaksService.ParseKept(WindowsUpdateTweaksService.FormatKept(p)));
+        Assert.Null(WindowsUpdateTweaksService.ParseKept(""));
+        Assert.Null(WindowsUpdateTweaksService.ParseKept("not|a date"));
+
+        Assert.Contains(nameof(SettingsService.PreviewBlockRestorePoint), SettingsService.UndoDataValues);   // Reset keeps it
+        string view = Src("Views", "ToolsView.xaml");
+        Assert.Contains("Text=\"{Binding PreviewRestorePointNote, Mode=OneWay}\"", view);
+        Assert.DoesNotContain("DeleteRestorePoint", Service);   // Systema never deletes restore points
     }
+
+    // ── Insider PCs, and the old block ──────────────────────────────────────
+
+    [Theory]
+    [InlineData(true,  false, "This PC is in the Windows Insider Program")]   // blocking would strand it
+    [InlineData(false, true,  "Not in the Insider Program")]
+    public void PreviewBuilds_AreLeftAloneOnAnInsiderPc(bool insider, bool block, string rule)
+    {
+        var d = PreviewBlockRules.DecidePreviewBuilds(new PreviewBuildsFacts(insider));
+        Assert.Equal((block, rule), (d.Block, d.Rule));
+    }
+
+    [Theory]
+    [InlineData(true,  true,  "Systema's old block is still there")]
+    [InlineData(false, false, "Not Systema's")]   // any one of them alone may be an organization's
+    public void TheOldBlocksLeftovers_GoOnlyWhenTheyreSystemas(bool allThree, bool remove, string rule)
+    {
+        var d = PreviewBlockRules.DecideOldBlock(new OldPreviewBlockFacts(allThree));
+        Assert.Equal((remove, rule), (d.Remove, d.Rule));
+    }
+
+    // ── Undone exactly ──────────────────────────────────────────────────────
 
     [Fact]
-    public void MissingBranchReadinessLevel_ReturnsFalse()
+    public void TurningItOff_PutsBackExactlyWhatWasThere()
     {
-        Assert.False(WindowsUpdateTweaksService.EvaluateBlockState(
-            manage:    (object)1,
-            policyVal: (object)0,
-            branch:    null,
-            optional:  (object)0));
+        string allow = Body(Service, "public async Task<TweakResult> AllowPreviewUpdatesAsync()");
+        Assert.Contains("FeatureOriginalsState.NeverChanged", allow);   // uninstall runs it for everyone
+        Assert.Contains("RestoreValueIn(PolicyOriginalsKey, v)", allow);
+        Assert.Contains("DeletePolicyKeyIfEmpty();", allow);           // an empty policy key reads as managed
+        Assert.DoesNotContain("SetValue(", allow);
+
+        string write = Body(Service, "private TweakResult WriteBlock()");
+        int record = write.IndexOf("RecordOriginalIn(PolicyOriginalsKey, v, upgrading)", StringComparison.Ordinal);
+        int set    = write.IndexOf("WriteValue(v, v.Value, v.Kind)", StringComparison.Ordinal);
+        Assert.True(record > 0 && set > record, "recorded before it's written");
+        Assert.Contains("bool held = IsPreviewUpdatesBlocked();", write);   // read back
     }
 
+    // The card is honest about Windows Update's "managed" note.
     [Fact]
-    public void MissingAllowOptionalContent_ReturnsFalse()
+    public void TheCard_SaysWhatItDoes()
     {
-        // This is the key that blocks monthly Preview CUs. If it's absent, the
-        // IsPreviewUpdatesBlocked check must return false (not partially-blocked).
-        Assert.False(WindowsUpdateTweaksService.EvaluateBlockState(
-            manage:    (object)1,
-            policyVal: (object)0,
-            branch:    (object)16,
-            optional:  null));
-    }
-
-    [Fact]
-    public void AllNull_ReturnsFalse()
-    {
-        Assert.False(WindowsUpdateTweaksService.EvaluateBlockState(null, null, null, null));
-    }
-
-    [Fact]
-    public void ManagePreviewBuilds_WrongValue_ReturnsFalse()
-    {
-        // ManagePreviewBuilds must be 1 to enable management. 0 means off.
-        Assert.False(WindowsUpdateTweaksService.EvaluateBlockState(
-            manage:    (object)0,
-            policyVal: (object)0,
-            branch:    (object)16,
-            optional:  (object)0));
-    }
-
-    [Fact]
-    public void ManagePreviewBuildsPolicyValue_WrongValue_ReturnsFalse()
-    {
-        // PolicyValue must be 0 to block builds. 1 = allow Insider builds.
-        Assert.False(WindowsUpdateTweaksService.EvaluateBlockState(
-            manage:    (object)1,
-            policyVal: (object)1,
-            branch:    (object)16,
-            optional:  (object)0));
-    }
-
-    [Fact]
-    public void BranchReadinessLevel_WrongValue_ReturnsFalse()
-    {
-        // Insider rings use values 2 (Dev), 4 (Beta), 8 (Release Preview).
-        // Only 16 = General Availability Channel is correct.
-        Assert.False(WindowsUpdateTweaksService.EvaluateBlockState(
-            manage:    (object)1,
-            policyVal: (object)0,
-            branch:    (object)2,   // Dev ring — wrong
-            optional:  (object)0));
-    }
-
-    [Fact]
-    public void AllowOptionalContent_WrongValue_ReturnsFalse()
-    {
-        // AllowOptionalContent = 1 means preview CUs are allowed — block not fully applied.
-        Assert.False(WindowsUpdateTweaksService.EvaluateBlockState(
-            manage:    (object)1,
-            policyVal: (object)0,
-            branch:    (object)16,
-            optional:  (object)1));
-    }
-
-    [Fact]
-    public void WrongTypes_NotInt_ReturnsFalse()
-    {
-        // Registry.GetValue returns object? — a string or other type must not crash and must
-        // return false (pattern match `is int` will fail gracefully).
-        Assert.False(WindowsUpdateTweaksService.EvaluateBlockState(
-            manage:    "1",   // string, not int
-            policyVal: "0",
-            branch:    "16",
-            optional:  "0"));
-    }
-
-    // ══════════════════════════════════════════════════════════════════════════
-    // 2. Auto-heal guard condition — verifies the race condition fix
-    //
-    //    Context: DoRefreshAsync has an auto-heal that re-applies the block if
-    //    the registry is unblocked but the saved setting says "on". Before the
-    //    fix, it would fire mid-toggle (toggle writes registry first, then waits
-    //    for gpupdate ~10s, then writes the setting). The 137ms refresh cycle
-    //    would see registry=unblocked, setting=on → fire auto-heal → re-block.
-    //
-    //    Fix: added `&& !IsPreviewUpdatesLoading` to the guard so auto-heal is
-    //    suppressed while a toggle is in flight.
-    //
-    //    These tests document and verify the boolean guard expression directly.
-    // ══════════════════════════════════════════════════════════════════════════
-
-    [Fact]
-    public void AutoHealGuard_RegistryUnblocked_SettingOn_NotLoading_ShouldHeal()
-    {
-        // Normal auto-heal scenario: the block dropped (e.g. Windows removed it),
-        // the saved setting says it should be on, no toggle is in flight → heal.
-        bool previewBlocked            = false;  // registry: unblocked
-        bool blockPreviewUpdatesEnabled = true;  // saved setting: should be blocked
-        bool isPreviewUpdatesLoading   = false;  // no toggle in flight
-
-        bool shouldHeal = !previewBlocked && blockPreviewUpdatesEnabled && !isPreviewUpdatesLoading;
-
-        Assert.True(shouldHeal, "Auto-heal should fire when registry dropped and no toggle is running.");
-    }
-
-    [Fact]
-    public void AutoHealGuard_RegistryUnblocked_SettingOn_Loading_ShouldNotHeal()
-    {
-        // Race condition scenario: user just clicked "off" — registry is being
-        // cleared but gpupdate is still running (setting not yet written).
-        // IsPreviewUpdatesLoading = true → guard must suppress auto-heal.
-        bool previewBlocked            = false;  // registry: unblocked (toggle just cleared it)
-        bool blockPreviewUpdatesEnabled = true;  // saved setting: still "on" (gpupdate pending)
-        bool isPreviewUpdatesLoading   = true;   // toggle is in flight!
-
-        bool shouldHeal = !previewBlocked && blockPreviewUpdatesEnabled && !isPreviewUpdatesLoading;
-
-        Assert.False(shouldHeal, "Auto-heal must NOT fire while a toggle is in progress — this was the v1.7.63 race condition.");
-    }
-
-    [Fact]
-    public void AutoHealGuard_AlreadyBlocked_ShouldNotHeal()
-    {
-        // Registry is already fully blocked → no heal needed regardless of loading state.
-        bool previewBlocked            = true;
-        bool blockPreviewUpdatesEnabled = true;
-        bool isPreviewUpdatesLoading   = false;
-
-        bool shouldHeal = !previewBlocked && blockPreviewUpdatesEnabled && !isPreviewUpdatesLoading;
-
-        Assert.False(shouldHeal);
-    }
-
-    [Fact]
-    public void AutoHealGuard_SettingOff_RegistryUnblocked_ShouldNotHeal()
-    {
-        // User turned the feature off — both registry and setting agree → no heal.
-        bool previewBlocked            = false;
-        bool blockPreviewUpdatesEnabled = false;
-        bool isPreviewUpdatesLoading   = false;
-
-        bool shouldHeal = !previewBlocked && blockPreviewUpdatesEnabled && !isPreviewUpdatesLoading;
-
-        Assert.False(shouldHeal);
-    }
-
-    [Fact]
-    public void AutoHealGuard_SettingOff_Loading_ShouldNotHeal()
-    {
-        // Toggle is running but setting is already false — definitely no heal.
-        bool previewBlocked            = false;
-        bool blockPreviewUpdatesEnabled = false;
-        bool isPreviewUpdatesLoading   = true;
-
-        bool shouldHeal = !previewBlocked && blockPreviewUpdatesEnabled && !isPreviewUpdatesLoading;
-
-        Assert.False(shouldHeal);
-    }
-
-    // ══════════════════════════════════════════════════════════════════════════
-    // 3. Three-value partial-block scenarios
-    //    Before v1.7.63 the service only wrote 3 keys. If a user upgraded from
-    //    an older version, IsPreviewUpdatesBlocked() returns false (triggering
-    //    auto-heal on next app start which re-applies all 4 keys).
-    //    These tests document that "partial block → not fully blocked" behaviour.
-    // ══════════════════════════════════════════════════════════════════════════
-
-    [Fact]
-    public void ThreeKeys_MissingAllowOptionalContent_NotFullyBlocked()
-    {
-        // Older Systema wrote only 3 keys (ManagePreviewBuilds + PolicyValue + Branch).
-        // AllowOptionalContent was added later. Three keys alone must return false
-        // so the auto-heal fires on next startup to apply the full 4-key set.
-        Assert.False(WindowsUpdateTweaksService.EvaluateBlockState(
-            manage:    (object)1,
-            policyVal: (object)0,
-            branch:    (object)16,
-            optional:  null));   // not yet written by older version
-    }
-
-    [Fact]
-    public void FourKeys_AllPresent_FullyBlocked()
-    {
-        // Post-v1.7.63 layout: all 4 keys present → fully blocked (core block).
-        Assert.True(WindowsUpdateTweaksService.EvaluateBlockState(
-            manage:    (object)1,
-            policyVal: (object)0,
-            branch:    (object)16,
-            optional:  (object)0));
-    }
-
-    // ══════════════════════════════════════════════════════════════════════════
-    // 4. WUfB activation is INTENTIONALLY no longer written (v0.7.9 hotfix)
-    //
-    //    History: v1.7.67 added DeferQualityUpdates=1 + DeferQualityUpdatesPeriodInDays=0
-    //    to BlockPreviewUpdatesAsync because AllowOptionalContent=0 is ignored on
-    //    Win11 22H2+ unless WUfB is active. Tests EvaluateWufbState_* used to
-    //    pin that behaviour.
-    //
-    //    v0.7.9 hotfix: those two keys are NOT written anymore — and are actively
-    //    REMOVED on apply — because activating WUfB on a non-MDM consumer install
-    //    makes the WU client try to resolve management COM interfaces that don't
-    //    fully exist on standalone Pro/Home machines, returning 0x80004002
-    //    E_NOINTERFACE on the next update scan. The previous EvaluateWufbState_*
-    //    tests are removed (the method is gone). Replaced with the source-scan
-    //    regression guards below.
-    // ══════════════════════════════════════════════════════════════════════════
-
-    [Fact]
-    public void BlockPreviewUpdatesSource_DoesNotWriteDeferQualityUpdates()
-    {
-        var src = ReadWindowsUpdateTweaksServiceSource();
-
-        var setDeferQuality = System.Text.RegularExpressions.Regex.Match(
-            src, @"SetValue\s*\(\s*""DeferQualityUpdates""");
-        Assert.False(setDeferQuality.Success,
-            "BlockPreviewUpdatesAsync must NOT write DeferQualityUpdates — it activates " +
-            "WUfB which breaks Windows Update on non-MDM machines (E_NOINTERFACE).");
-
-        var setDeferDays = System.Text.RegularExpressions.Regex.Match(
-            src, @"SetValue\s*\(\s*""DeferQualityUpdatesPeriodInDays""");
-        Assert.False(setDeferDays.Success,
-            "BlockPreviewUpdatesAsync must NOT write DeferQualityUpdatesPeriodInDays — " +
-            "see DeferQualityUpdates comment above.");
-    }
-
-    [Fact]
-    public void BlockPreviewUpdatesSource_DeletesLegacyWufbKeys()
-    {
-        var src = ReadWindowsUpdateTweaksServiceSource();
-
-        var deleteQuality = System.Text.RegularExpressions.Regex.Match(
-            src, @"DeleteValue\s*\(\s*""DeferQualityUpdates""");
-        Assert.True(deleteQuality.Success,
-            "BlockPreviewUpdatesAsync should DeleteValue(\"DeferQualityUpdates\") so users " +
-            "who already have it set from an earlier Systema version get unbroken.");
-
-        var deleteDays = System.Text.RegularExpressions.Regex.Match(
-            src, @"DeleteValue\s*\(\s*""DeferQualityUpdatesPeriodInDays""");
-        Assert.True(deleteDays.Success,
-            "BlockPreviewUpdatesAsync should DeleteValue(\"DeferQualityUpdatesPeriodInDays\").");
-    }
-
-    private static string ReadWindowsUpdateTweaksServiceSource()
-    {
-        var asmDir = System.IO.Path.GetDirectoryName(
-            typeof(WindowsUpdateTweaksTests).Assembly.Location)!;
-        var path = System.IO.Path.GetFullPath(System.IO.Path.Combine(
-            asmDir, "..", "..", "..", "..", "..",
-            "src", "Systema", "Services", "WindowsUpdateTweaksService.cs"));
-        Assert.True(System.IO.File.Exists(path), $"Source file not found at {path}");
-        return System.IO.File.ReadAllText(path);
+        string view = Src("Views", "ToolsView.xaml");
+        Assert.Contains("(\"Enable optional updates\" and \"Manage preview builds\", both off)", view);
+        Assert.Contains("restore point and keeps it", view);
+        Assert.Contains("Windows Update says some settings are managed by your organization", view);
     }
 }

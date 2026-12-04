@@ -31,12 +31,108 @@ public class SettingsService
 {
     private const string RegistryKey = @"Software\Systema";
 
+    // ── Undo data ─────────────────────────────────────────────────────────────
+    // Some of what lives under HKCU\Software\Systema is not a preference at all: it is the ONLY
+    // record of what Windows had before Systema changed it (a service's start type, an audio
+    // effect chain, a scheduled task, a DNS server...). "Reset all settings" used to delete the
+    // whole key, and with it those records, so every change Systema had made became permanent:
+    // its switches could no longer put things back, and neither could uninstall. Reset now keeps
+    // exactly these; uninstall uses them to undo everything, and only then deletes the key.
+    // Anything new that records an original belongs in one of these two lists.
+
+    /// <summary>Subkeys of HKCU\Software\Systema that hold originals.</summary>
+    public static readonly string[] UndoDataSubkeys =
+    {
+        "ServiceDefaults",        // services' start types before Service cleanup / No Telemetry Pro / the Services page
+        "TaskDefaults",           // telemetry scheduled tasks
+        "ServiceUserChoices",     // services the user switched off themselves (fix-ups leave them alone)
+        "ServiceRefusals",        // services Windows wouldn't let the cleanup change (so it isn't retried forever)
+        "Audio",                  // audio effect chains and spatial originals (the APO CLSIDs exist nowhere else)
+        "AudioServiceDefaults",   // vendor audio services' start types
+        "AudioStartupDefaults",   // vendor audio startup entries
+        "GfxSchedDefaults",       // MMCSS graphics task values
+        "EngineDefaults",         // the Systema Engine tweaks' original values
+        "PolicyDefaults",         // original values No Telemetry Pro and "Disable suggestions & nags" replaced, and services already off before
+        "RealtekBackup",          // what the Realtek cleaner removed (uninstall strings, versions)
+        "PrivacyBackup",          // an older Privacy Hardening feature's backed-up values
+    };
+
+    /// <summary>Values directly under HKCU\Software\Systema that hold originals or system state.</summary>
+    public static readonly string[] UndoDataValues =
+    {
+        nameof(MmProfileSavedActive), nameof(MmProfileSavedPriority),
+        nameof(MmProfileSavedSchedCategory), nameof(MmProfileSavedSfioPriority),   // MMCSS Games task during a boost
+        nameof(PlanBeforeOptimization),   // the power plan battery modes put back
+        nameof(BatteryPlanInEffect),      // whether that plan still needs putting back
+        nameof(UltimatePlanGuid),         // the one Ultimate Performance copy (stops duplicates)
+        nameof(SmbV1RemovalBootTicks),    // SMBv1 removal waiting for a restart
+        nameof(DnsIntentPrimary),         // the DNS profile on the adapters (the network watch keeps it)
+        nameof(DnsOriginals),             // each adapter's DNS from before Systema
+        nameof(CoreEfficiencyOriginals),  // each power plan's processor values from before Core Efficiency
+        nameof(PreviewBlockRestorePoint), // the restore point from before "Block preview updates"
+    };
+
+    /// <summary>
+    /// "Reset all settings": deletes every Systema preference (back to factory defaults) but keeps
+    /// the undo data, so everything Systema changed can still be put back by its own switch or by
+    /// uninstall. Returns how many values and subkeys were removed.
+    /// </summary>
+    public static int ResetPreferencesKeepingUndoData()
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(RegistryKey, writable: true);
+        return key == null ? 0 : ResetPreferencesKeepingUndoData(key);
+    }
+
+    /// <summary>The same, on a given key (tests run it on a throwaway one).</summary>
+    internal static int ResetPreferencesKeepingUndoData(RegistryKey key)
+    {
+        int removed = 0;
+        var keepValues  = new HashSet<string>(UndoDataValues,  StringComparer.OrdinalIgnoreCase);
+        var keepSubkeys = new HashSet<string>(UndoDataSubkeys, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var name in key.GetValueNames())
+        {
+            if (keepValues.Contains(name)) continue;
+            try { key.DeleteValue(name, throwOnMissingValue: false); removed++; } catch { }
+        }
+        foreach (var sub in key.GetSubKeyNames())
+        {
+            if (keepSubkeys.Contains(sub)) continue;
+            try { key.DeleteSubKeyTree(sub, throwOnMissingSubKey: false); removed++; } catch { }
+        }
+        return removed;
+    }
+
     // ── Restore Point ─────────────────────────────────────────────────────────
 
     public bool SkipRestorePoint
     {
         get => ReadBool(nameof(SkipRestorePoint), defaultValue: false);
         set => WriteBool(nameof(SkipRestorePoint), value);
+    }
+
+    // ── Starting in the background ────────────────────────────────────────────
+
+    /// <summary>
+    /// "Running in the background. Double-click to open." has been shown once, on a start without
+    /// a window. It used to show at every boot (Core/StartupNoticeRules.cs).
+    /// </summary>
+    public bool BackgroundNoticeShown
+    {
+        get => ReadBool(nameof(BackgroundNoticeShown), defaultValue: false);
+        set => WriteBool(nameof(BackgroundNoticeShown), value);
+    }
+
+    // ── Log ───────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// "Keep a log" (Settings > Backup and support). On by default. LoggerService reads the same
+    /// value at startup, before its first line (Core/LogRules.cs), and the switch tells it at once.
+    /// </summary>
+    public bool LoggingEnabled
+    {
+        get => ReadBool(nameof(LoggingEnabled), defaultValue: true);
+        set => WriteBool(nameof(LoggingEnabled), value);
     }
 
     // ── Game Booster ──────────────────────────────────────────────────────────
@@ -272,15 +368,17 @@ public class SettingsService
 
     /// <summary>
     /// Persists the active battery optimization mode across sessions.
-    /// "" = none, "balanced" = 99% DC cap, "max" = 80% DC cap.
+    /// "" = none, "balanced" = 99% DC cap, "max" = 80% DC cap, "performance" = High Performance
+    /// on battery with no cap.
     /// </summary>
     public string BatteryOptimizationMode
     {
         get => ReadString(nameof(BatteryOptimizationMode), defaultValue: "") ?? "";
         set
         {
-            // Guard against corrupt/unknown values — only "" | "balanced" | "max" are valid.
-            if (value != "" && value != "balanced" && value != "max") value = "";
+            // Guard against corrupt/unknown values. "performance" was missing here, so that mode
+            // was saved as "" and was gone after a restart.
+            if (value != "" && value != "balanced" && value != "max" && value != "performance") value = "";
             WriteString(nameof(BatteryOptimizationMode), value);
         }
     }
@@ -354,6 +452,83 @@ public class SettingsService
         set => WriteString(nameof(PlanBeforeOptimization), value);
     }
 
+    /// <summary>
+    /// Whether the plan in effect is a battery mode's: Systema switched to it on battery and hasn't
+    /// put the plugged-in plan back yet. "1" or "0"; "" until it's first recorded (0.7.375). Lets
+    /// plugging in while Systema wasn't running (asleep, shut down, restarting) still get your plan
+    /// back at the next start. See Core/PowerSourceRules.cs.
+    /// </summary>
+    public string BatteryPlanInEffect
+    {
+        get => ReadString(nameof(BatteryPlanInEffect), defaultValue: "") ?? "";
+        set => WriteString(nameof(BatteryPlanInEffect), value);
+    }
+
+    /// <summary>
+    /// The one "Ultimate Performance" copy Systema made or kept (a scheme GUID), or "pending" while
+    /// it is being made. Non-empty means Systema never runs /duplicatescheme again: that is the hard
+    /// stop on the pile-up older versions caused. See PowerPlanService.
+    /// </summary>
+    public string UltimatePlanGuid
+    {
+        get => ReadString(nameof(UltimatePlanGuid), defaultValue: "") ?? "";
+        set => WriteString(nameof(UltimatePlanGuid), value);
+    }
+
+    /// <summary>
+    /// The boot (UTC ticks of its start) in which SMBv1 was last removed, 0 if never. The removal
+    /// only completes at the next restart; see OptionalFeaturesService.IsSMBv1RemovalPendingRestart.
+    /// </summary>
+    public long SmbV1RemovalBootTicks
+    {
+        get => long.TryParse(ReadString(nameof(SmbV1RemovalBootTicks), defaultValue: null), out long v) ? v : 0;
+        set => WriteString(nameof(SmbV1RemovalBootTicks), value.ToString());
+    }
+
+    /// <summary>
+    /// The primary IPv4 server of the DNS profile Systema keeps on this PC's network adapters
+    /// ("1.1.1.1"), or "" when it keeps none. The network watch in DnsService uses it to step
+    /// aside on networks that need their own DNS and to come back afterwards.
+    /// </summary>
+    public string DnsIntentPrimary
+    {
+        get => ReadString(nameof(DnsIntentPrimary), defaultValue: "") ?? "";
+        set => WriteString(nameof(DnsIntentPrimary), value);
+    }
+
+    /// <summary>
+    /// Undo data: each adapter's DNS from before Systema first changed it, as JSON
+    /// ({ "{guid}": { "V4": "...", "V6": "..." } }, "" meaning automatic). Uninstall puts these back.
+    /// </summary>
+    public string DnsOriginals
+    {
+        get => ReadString(nameof(DnsOriginals), defaultValue: "") ?? "";
+        set => WriteString(nameof(DnsOriginals), value);
+    }
+
+    /// <summary>
+    /// Undo data: each power plan's processor values from before Core Efficiency first wrote to it,
+    /// as JSON ({ "plan": { "setting": [ac, dc] } }, null meaning Windows' default). Turning Core
+    /// Efficiency off (or uninstalling) puts them back (Core/CoreEfficiencyOffRules.cs).
+    /// </summary>
+    public string CoreEfficiencyOriginals
+    {
+        get => ReadString(nameof(CoreEfficiencyOriginals), defaultValue: "") ?? "";
+        set => WriteString(nameof(CoreEfficiencyOriginals), value);
+    }
+
+    /// <summary>
+    /// The restore point from before "Block preview updates" first changed Windows Update, kept so
+    /// the card can name it and System Restore can go back to it: "sequence|creation time (ISO)".
+    /// Systema never deletes restore points (Windows itself may, when System Protection runs out of
+    /// space). Kept after the block is turned off, and through Reset.
+    /// </summary>
+    public string PreviewBlockRestorePoint
+    {
+        get => ReadString(nameof(PreviewBlockRestorePoint), defaultValue: "") ?? "";
+        set => WriteString(nameof(PreviewBlockRestorePoint), value);
+    }
+
     // ── Game Booster — per-session actions ────────────────────────────────────
 
     /// <summary>Free RAM from background processes when a game starts.</summary>
@@ -392,16 +567,13 @@ public class SettingsService
     }
 
     /// <summary>
-    /// Tune the Windows Multimedia System Profile (GPU Priority, Scheduling Category,
-    /// SystemResponsiveness=0) for gaming.
-    /// Default: false — can cause screen tearing on some systems; opt-in only.
+    /// "Use the high-priority games profile": the MMCSS "Games" task (Priority 6, Scheduling
+    /// Category High, SFIO Priority High) while a game runs, put back after. SystemResponsiveness
+    /// is never touched here. On by default; its switch is on the Game Booster page again since
+    /// 0.7.394 (it ran with no switch from 0.7.282).
     /// </summary>
     public bool GameBoosterGpuProfile
     {
-        // Defaults ON. This is the single most valuable thing a boost does, and before v0.7.281
-        // the process priority raise ran unconditionally — the toggle only gated the MMCSS
-        // profile. Gating the priority raise behind a setting that defaulted to false meant a
-        // game was detected and then nothing happened to it.
         get => ReadBool(nameof(GameBoosterGpuProfile), defaultValue: true);
         set => WriteBool(nameof(GameBoosterGpuProfile), value);
     }
@@ -451,7 +623,9 @@ public class SettingsService
         set => WriteBool(nameof(GameBoosterFlushDns), value);
     }
 
-    /// <summary>Disable network adapter power management while gaming (restored on exit).</summary>
+    /// <summary>"Turn off network adapter power saving": PnPCapabilities 24 on each adapter while gaming,
+    /// put back after. Windows reads it when an adapter starts. On by default; its switch is on the
+    /// Game Booster page again since 0.7.394 (it ran with no switch from 0.7.152).</summary>
     public bool GameBoosterNicPowerSaving
     {
         get => ReadBool(nameof(GameBoosterNicPowerSaving), defaultValue: true);
@@ -498,6 +672,25 @@ public class SettingsService
     {
         get => ReadBool(nameof(GameBoosterPauseCharging), defaultValue: false);
         set => WriteBool(nameof(GameBoosterPauseCharging), value);
+    }
+
+    /// <summary>
+    /// "Raise game priority": the real game's CPU, disk, GPU, memory and network priority as high
+    /// as Windows allows short of realtime, during a boost (Services/GamePriorityService.cs). ON by
+    /// default since 0.7.390, the user's call after testing 0.7.389's keeper: "works with most
+    /// games". Some games may still misbehave or close, so the card keeps its warning.
+    /// </summary>
+    public bool GameBoosterRaiseGamePriority
+    {
+        get => ReadBool(nameof(GameBoosterRaiseGamePriority), defaultValue: true);
+        set => WriteBool(nameof(GameBoosterRaiseGamePriority), value);
+    }
+
+    /// <summary>A "Raise game priority" network policy was made and not yet removed (startup cleans up).</summary>
+    public bool GameBoosterNetworkPolicyLeft
+    {
+        get => ReadBool(nameof(GameBoosterNetworkPolicyLeft), defaultValue: false);
+        set => WriteBool(nameof(GameBoosterNetworkPolicyLeft), value);
     }
 
     // ── Intel iGPU panel ──────────────────────────────────────────────────────
@@ -549,6 +742,21 @@ public class SettingsService
     {
         get => ReadBool(nameof(NvidiaGpuPreferMaxPerformance), defaultValue: false);
         set => WriteBool(nameof(NvidiaGpuPreferMaxPerformance), value);
+    }
+
+    /// <summary>The boot (UTC boot-time ticks) that <see cref="NvidiaBootMaxPerformance"/> was
+    /// recorded in. Lets the NVIDIA page tell whether a restart is still pending.</summary>
+    public long NvidiaBootTicks
+    {
+        get => long.TryParse(ReadString(nameof(NvidiaBootTicks), defaultValue: null), out long v) ? v : 0;
+        set => WriteString(nameof(NvidiaBootTicks), value.ToString());
+    }
+
+    /// <summary>Whether the NVIDIA driver started this boot with "prefer maximum performance".</summary>
+    public bool NvidiaBootMaxPerformance
+    {
+        get => ReadBool(nameof(NvidiaBootMaxPerformance), defaultValue: false);
+        set => WriteBool(nameof(NvidiaBootMaxPerformance), value);
     }
 
     /// <summary>
@@ -713,6 +921,14 @@ public class SettingsService
     {
         get => ReadBool(nameof(KeepSystemaRunning), defaultValue: false);
         set => WriteBool(nameof(KeepSystemaRunning), value);
+    }
+
+    /// <summary>Systema switched its watchdog task off itself when you chose Exit from the tray, so
+    /// the next start switches it back on (Core/WatchdogRules.cs). Cleared at that start.</summary>
+    public bool WatchdogPausedByExit
+    {
+        get => ReadBool(nameof(WatchdogPausedByExit), defaultValue: false);
+        set => WriteBool(nameof(WatchdogPausedByExit), value);
     }
 
     // ── Generic helpers ───────────────────────────────────────────────────────

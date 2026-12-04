@@ -73,12 +73,14 @@ public static class SettingsSearchIndex
         new("GameBooster", "Turn off Wi-Fi when you're on a cable", "wifi ethernet cable wireless"),
         new("GameBooster", "Turn off Bluetooth", "bluetooth radio"),
         new("GameBooster", "Use the High performance power plan", "power plan high performance"),
+        new("GameBooster", "Use the high-priority games profile", "mmcss multimedia scheduler priority games profile cpu disk"),
+        new("GameBooster", "Turn off network adapter power saving", "network adapter nic power saving ethernet wifi"),
         new("GameBooster", "Free up memory before the game loads", "ram memory trim game"),
 
         // System Tweaks
         new("Tools", "CPU core efficiency", "core parking cpu heat cool quiet fan temperature"),
         new("Tools", "Block preview updates", "windows update preview optional updates"),
-        new("Tools", "DNS switcher", "dns cloudflare google quad9 internet"),
+        new("Tools", "DNS switcher", "dns cloudflare google quad9 internet ipv4 ipv6 encrypted doh https"),
         new("Tools", "Disable NTFS last-access timestamps", "ntfs disk ssd timestamps"),
         new("Tools", "Disable suggestions & nags", "ads tips nags suggestions"),
         new("Tools", "Disable web search in Start", "bing start menu web search"),
@@ -93,13 +95,13 @@ public static class SettingsSearchIndex
         new("TaskSleep", "Sleep tray apps", "nap tray notification area"),
         new("TaskSleep", "Sleep hidden apps", "nap covered hidden behind windows"),
         new("TaskSleep", "Sleep idle apps", "nap idle cpu background processes"),
-        new("TaskSleep", "Keep busy apps awake", "busy export render build awake"),
+        new("TaskSleep", "Keep busy apps awake", "busy export render build awake download internet sync"),
+        new("TaskSleep", "Internet usage wakes apps", "internet network download upload sync speed kb amount busy wake awake"),
         new("TaskSleep", "Hard CPU limit for sleeping apps", "cpu cap limit throttle"),
         new("TaskSleep", "Never-nap list", "exclude exceptions whitelist never sleep"),
         new("TaskSleep", "Launch Boost", "app launch faster open startup speed"),
         new("TaskSleep", "Responsiveness boosts", "responsive snappy tweaks"),
         new("TaskSleep", "Foreground priority boost", "foreground priority"),
-        new("TaskSleep", "Instant app focus", "focus switch alt tab"),
         new("TaskSleep", "Instant startup apps", "startup delay login"),
         new("TaskSleep", "Keep kernel in RAM", "paging executive kernel"),
         new("TaskSleep", "Fast app close", "close apps quickly shutdown"),
@@ -139,7 +141,7 @@ public static class SettingsSearchIndex
         // Nvidia Graphics
         new("Nvidia", "Max frame rate (FPS cap)", "fps cap limit framerate"),
         new("Nvidia", "Power management mode", "nvidia power performance"),
-        new("Nvidia", "Use your other GPU for video encoding", "nvenc encoding igpu intel amd discord obs shadowplay stream"),
+        new("Nvidia", "NVIDIA encoding", "nvenc video encoding igpu intel amd discord obs shadowplay stream other gpu"),
 
         // Dell
         new("Dell", "Thermal profile", "fan quiet cool ultra performance heat thermal bios"),
@@ -150,6 +152,7 @@ public static class SettingsSearchIndex
         new("Settings", "Launch on Windows startup", "startup boot login autostart"),
         new("Settings", "Keep Systema running", "tray background running"),
         new("Settings", "Diagnostic report", "logs bug report support diagnostics"),
+        new("Settings", "Keep a log", "log logs logging errors warnings activity diagnostics turn off"),
         new("Settings", "Export / import settings", "backup restore export import"),
         new("Settings", "Restore point manager", "system restore point"),
         new("Settings", "Reset all settings", "reset defaults"),

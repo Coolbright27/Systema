@@ -60,6 +60,15 @@ public partial class MemoryViewModel : ObservableObject, IAutoRefreshable, IDisp
     [ObservableProperty] private bool _isLoading;
     [ObservableProperty] private string _statusMessage = string.Empty;
 
+    // ── Status line (Core/StatusLineRules.cs) ─────────────────────────────────
+    // The 1-second refresh used to write the RAM line over every result ("OneDrive disabled",
+    // "Couldn't..."), so it was gone before it could be read (audit #19). Now it only does when
+    // the rules allow. Anything else written here counts as a result.
+    private readonly StatusLine _statusLine = new();
+    partial void OnStatusMessageChanged(string value) => _statusLine.Shown(StatusKind.Done);
+    private void ShowStatus(string text, StatusKind kind) { StatusMessage = text; _statusLine.Shown(kind); }
+    private void ShowRefreshStatus(string text) { if (_statusLine.RefreshMayReplace()) ShowStatus(text, StatusKind.Idle); }
+
     public long UsedRamMb => TotalRamMb - AvailableRamMb;
     public double RamUsagePercent => TotalRamMb > 0 ? (double)UsedRamMb / TotalRamMb * 100 : 0;
     public string UsedRamGb  => (UsedRamMb / 1024.0).ToString("0.0");
@@ -163,12 +172,18 @@ public partial class MemoryViewModel : ObservableObject, IAutoRefreshable, IDisp
         UsageHistoryValues = _usageHistory.ToArray();
     }
 
-    // ── "Speed up your startup" recommendation — currently-enabled High-impact apps ──
+    // ── "Speed up your startup": what "Turn them all off" would turn off ──
+    // Core/StartupRules.cs decides, so the card never names an app the button won't touch. Apps
+    // that keep files synced or backed up (OneDrive, Dropbox...) are left on, and the card says so.
     private System.Collections.Generic.IEnumerable<StartupItem> HeavyEnabled =>
-        StartupItems.Where(i => i.IsEnabled && i.ImpactLabel == "High");
+        StartupItems.Where(i => StartupRules.ForTurnAllOff(i).Action == StartupTurnOffAction.TurnOff);
+    private System.Collections.Generic.IEnumerable<StartupItem> KeptOn =>
+        StartupItems.Where(i => StartupRules.ForTurnAllOff(i).Action == StartupTurnOffAction.LeaveOn);
     public int    HighImpactCount          => HeavyEnabled.Count();
     public bool   HasStartupRecommendation => HighImpactCount > 0;
     public string HighImpactNames          => string.Join(", ", HeavyEnabled.Select(i => i.Name));
+    public bool   HasKeptOnApps            => KeptOn.Any();
+    public string KeptOnNames              => string.Join(", ", KeptOn.Select(i => i.Name));
     public string StartupRecommendationText => HighImpactCount == 1
         ? "1 app is slowing down your startup"
         : $"{HighImpactCount} apps are slowing down your startup";
@@ -178,6 +193,8 @@ public partial class MemoryViewModel : ObservableObject, IAutoRefreshable, IDisp
         OnPropertyChanged(nameof(HighImpactCount));
         OnPropertyChanged(nameof(HasStartupRecommendation));
         OnPropertyChanged(nameof(HighImpactNames));
+        OnPropertyChanged(nameof(HasKeptOnApps));
+        OnPropertyChanged(nameof(KeptOnNames));
         OnPropertyChanged(nameof(StartupRecommendationText));
     }
 
@@ -255,10 +272,20 @@ public partial class MemoryViewModel : ObservableObject, IAutoRefreshable, IDisp
             if (fullRefresh)
             {
                 // Registry read for configured sizes (fast) + WMI for current running size
+                var (entries, auto)              = await RunOnLargeStackAsync(() => _memoryService.GetPagefileLayout());
                 var (init, max, isSystemManaged) = await RunOnLargeStackAsync(() => _memoryService.GetPagefileSettings());
                 var (allocMb, usedMb)            = await RunOnLargeStackAsync(() => _memoryService.GetCurrentPagefileUsageMb());
+                char sys = MemoryService.SystemDriveLetter;
 
-                if (!isSystemManaged && init > 0)
+                if (entries.Any(e => e.OnOtherDrive(sys)))
+                {
+                    // A page file on another drive (Core/PagefileRules.cs): say where each one is.
+                    // A size picked here is set on the system drive only; the others are kept.
+                    bool onSystem = entries.Any(e => !e.AnyDrive && !e.OnOtherDrive(sys));
+                    RebuildPagefileOptions(applied: !isSystemManaged ? init : onSystem ? 0 : -1, recommended: rec);
+                    CurrentPagefileText = $"{PagefileList.Describe(entries, auto)}  ·  a size picked here is for {sys}: only";
+                }
+                else if (!isSystemManaged && init > 0)
                 {
                     // A fixed size is configured: the dropdown opens on it (or the nearest choice).
                     RebuildPagefileOptions(applied: init, recommended: rec);
@@ -284,12 +311,12 @@ public partial class MemoryViewModel : ObservableObject, IAutoRefreshable, IDisp
                 RaiseStartupRecommendation();
             }
 
-            StatusMessage = $"RAM: {TotalRamMb:N0} MB total, {AvailableRamMb:N0} MB free";
+            ShowRefreshStatus($"RAM: {TotalRamMb:N0} MB total, {AvailableRamMb:N0} MB free");
         }
         catch (Exception ex)
         {
             _log.Error("MemoryViewModel", "Refresh failed", ex);
-            StatusMessage = $"Error loading data: {ex.Message}";
+            ShowStatus($"Error loading data: {ex.Message}", StatusKind.Problem);
         }
         finally
         {
@@ -314,16 +341,16 @@ public partial class MemoryViewModel : ObservableObject, IAutoRefreshable, IDisp
             TweakResult result;
             if (choice.Mb == 0)
             {
-                StatusMessage = "Letting Windows decide the page file size...";
+                ShowStatus("Letting Windows decide the page file size...", StatusKind.Working);
                 result = await _memoryService.RevertToManagedPagefileAsync();
             }
             else
             {
-                StatusMessage = $"Setting a fixed {PagefileGb(choice.Mb)} page file...";
+                ShowStatus($"Setting a fixed {PagefileGb(choice.Mb)} page file...", StatusKind.Working);
                 result = await _memoryService.ConfigurePagefileAsync(choice.Mb, choice.Mb);
             }
 
-            StatusMessage = result.Message;
+            ShowStatus(result.Message, result.Success ? StatusKind.Done : StatusKind.Problem);
             if (result.Success)
             {
                 _appliedPagefileMb = choice.Mb;
@@ -339,7 +366,7 @@ public partial class MemoryViewModel : ObservableObject, IAutoRefreshable, IDisp
         catch (Exception ex)
         {
             _log.Error("MemoryViewModel", "Page file change threw an unexpected exception", ex);
-            StatusMessage = $"Error: {ex.Message}";
+            ShowStatus($"Error: {ex.Message}", StatusKind.Problem);
         }
         finally { IsLoading = false; }
     }
@@ -377,7 +404,7 @@ public partial class MemoryViewModel : ObservableObject, IAutoRefreshable, IDisp
         try
         {
             var result = await Task.Run(() => _startupService.SetStartupItemEnabled(item, !item.IsEnabled));
-            StatusMessage = result.Message;
+            ShowStatus(result.Message, result.Success ? StatusKind.Done : StatusKind.Problem);
             if (result.Success) item.IsEnabled = !item.IsEnabled;
             // Always re-insert so the toggle switch re-binds to the TRUE IsEnabled — commits the
             // change on success, and reverts the switch visually if it failed (e.g. needs admin).
@@ -388,16 +415,17 @@ public partial class MemoryViewModel : ObservableObject, IAutoRefreshable, IDisp
         catch (Exception ex)
         {
             _log.Error("MemoryViewModel", "Toggle startup item failed", ex);
-            StatusMessage = $"Error: {ex.Message}";
+            ShowStatus($"Error: {ex.Message}", StatusKind.Problem);
         }
     }
 
-    /// <summary>One-tap "speed up startup": disables every currently-enabled High-impact item.</summary>
+    /// <summary>One-tap "speed up startup": turns off what Core/StartupRules.cs says to (the heavy
+    /// apps, except ones that keep files synced or backed up).</summary>
     [RelayCommand]
     private async Task DisableHeavyStartupAsync()
     {
-        // Snapshot first — ToggleStartupItemAsync mutates the collection as it goes.
-        foreach (var item in StartupItems.Where(i => i.IsEnabled && i.ImpactLabel == "High").ToList())
+        // Snapshot first: ToggleStartupItemAsync mutates the collection as it goes.
+        foreach (var item in HeavyEnabled.ToList())
             await ToggleStartupItemAsync(item);
         RaiseStartupRecommendation();
     }

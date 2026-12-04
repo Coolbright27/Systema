@@ -472,6 +472,19 @@
         <Setter Property="FontSize" Value="13"/>
     </Style>
 
+    <!-- A switch Auto Pilot keeps in place: locked while its card says so (SettingsCard.IsAutoPilotLocked,
+         decided by Core/AutoPilotSwitchRules.cs), with the same look and words as the other pages' locks. -->
+    <Style x:Key="AutoPilotToggle" TargetType="CheckBox" BasedOn="{StaticResource ToggleSwitch}">
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding IsAutoPilotLocked, RelativeSource={RelativeSource AncestorType=ctl:SettingsCard}}" Value="True">
+                <Setter Property="IsEnabled" Value="False"/>
+                <Setter Property="Opacity"   Value="0.4"/>
+                <Setter Property="ToolTip"   Value="Managed by Auto Pilot. Turn off Auto Pilot Mode to change it."/>
+                <Setter Property="ToolTipService.ShowOnDisabled" Value="True"/>
+            </DataTrigger>
+        </Style.Triggers>
+    </Style>
+
     <!-- ============================================================ -->
     <!--  LISTVIEW / DATAGRID                                         -->
     <!-- ============================================================ -->

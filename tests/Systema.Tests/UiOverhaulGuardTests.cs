@@ -321,14 +321,26 @@ public class UiOverhaulGuardTests
         Assert.Matches(@"<Style TargetType=""ToolTip"">", theme);
     }
 
-    // Status colours are hand-tinted in pages (#1A22C55E and friends), so changing them in the
-    // theme would leave pages mismatched. The overhaul deliberately leaves them alone.
+    // Status colours are Windows 11's own in both themes (WinUI SystemFillColorSuccess / Caution /
+    // Critical and their backgrounds). Dark mode used the app's own shades (#22C55E, #F59E0B,
+    // #EF4444) until 0.7.384; that was kept only while pages hand-tinted them, and now every tint
+    // comes from the palette.
     [Fact]
-    public void StatusColours_AreUnchanged()
+    public void StatusColours_AreWindowsOwn()
     {
-        string theme = StripXmlComments(ReadSrc("Resources", "Themes", "Palette.Dark.xaml"));
-        Assert.Contains(@"<Color x:Key=""AccentGreenColor"">#22C55E</Color>", theme);
-        Assert.Contains(@"<Color x:Key=""AccentYellowColor"">#F59E0B</Color>", theme);
-        Assert.Contains(@"<Color x:Key=""AccentRedColor"">#EF4444</Color>", theme);
+        string dark  = StripXmlComments(ReadSrc("Resources", "Themes", "Palette.Dark.xaml"));
+        Assert.Contains(@"<Color x:Key=""AccentGreenColor"">#6CCB5F</Color>", dark);
+        Assert.Contains(@"<Color x:Key=""AccentYellowColor"">#FCE100</Color>", dark);
+        Assert.Contains(@"<Color x:Key=""AccentRedColor"">#FF99A4</Color>", dark);
+        Assert.Contains(@"x:Key=""BadgeNappingBrush""      Color=""#433519""", dark);
+        Assert.Contains(@"x:Key=""BadgeGoodBrush""         Color=""#393D1B""", dark);
+        Assert.Contains(@"x:Key=""BadgeBadBrush""          Color=""#442726""", dark);
+        foreach (var old in new[] { "22C55E", "F59E0B", "EF4444" })
+            Assert.DoesNotContain(old, dark, StringComparison.OrdinalIgnoreCase);
+
+        string light = StripXmlComments(ReadSrc("Resources", "Themes", "Palette.Light.xaml"));
+        Assert.Contains(@"<Color x:Key=""AccentGreenColor"">#0F7B0F</Color>", light);
+        Assert.Contains(@"<Color x:Key=""AccentYellowColor"">#9D5D00</Color>", light);
+        Assert.Contains(@"<Color x:Key=""AccentRedColor"">#C42B1C</Color>", light);
     }
 }

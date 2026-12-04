@@ -107,7 +107,7 @@
                                     <TextBlock Text="{Binding RecommendedStatusText}" Style="{StaticResource CaptionText}"
                                                VerticalAlignment="Center"/>
                                 </StackPanel>
-                                <TextBlock Text="A restore point is created first." Style="{StaticResource CardNote}"/>
+                                <TextBlock Text="A restore point is made first, unless you skip them in Settings." Style="{StaticResource CardNote}"/>
                             </StackPanel>
                         </ctl:SettingsCard.Description>
                         <CheckBox Style="{StaticResource ToggleSwitch}"
@@ -122,6 +122,8 @@
                             <StackPanel>
                                 <TextBlock Text="Stops Windows collecting and sending data about how you use your PC. Fully reversible."
                                            Style="{StaticResource CardDescription}"/>
+                                <TextBlock Text="While it's on, Edge and some Windows settings pages say they're managed by your organization. That's because it works through Windows policies, not because someone else controls your PC."
+                                           Style="{StaticResource CardNote}"/>
 
                                 <!-- What this turns off (disclosure) -->
                                 <Button Command="{Binding ToggleTelemetryDetailsCommand}" Style="{StaticResource ExpanderButton}"

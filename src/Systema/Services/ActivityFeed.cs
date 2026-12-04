@@ -102,6 +102,12 @@ public sealed class ActivityFeed
                     return Line("The power plan changed, so Systema re-applied core parking.");
                 return null;
 
+            case "TaskSleepViewModel":
+                // The one-time move to "Disable background Store apps" being off by default.
+                if (message.StartsWith("Store apps can run in the background again", StringComparison.Ordinal))
+                    return Line("Store apps like Phone Link and Mail can run in the background again, so you get their notifications. You can turn this off again under Systema Engine.");
+                return null;
+
             case "DashboardViewModel":
                 if (message.StartsWith("Auto-Pilot Mode ON", StringComparison.Ordinal))
                     return Line("Auto Pilot turned on and is applying every recommended optimization.");

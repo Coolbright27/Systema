@@ -1,13 +1,24 @@
+// ════════════════════════════════════════════════════════════════════════════
+// CrashReportWindow.xaml.cs  ·  Crash and error reports, in a standard Windows window
+// ════════════════════════════════════════════════════════════════════════════
+//
+// Three kinds, one window:
+//   ShowCrash          fatal. Closing it closes Systema, whichever way it is closed (its button,
+//                      Windows' X, Alt+F4, Esc), so Systema never keeps running broken.
+//   ShowError          a problem Systema survived. Closing it just dismisses it.
+//   ShowPreviousCrash  the last session ended mid-operation (CrashGuard's sentinel). A warning,
+//                      not an error: Systema is running fine now.
+// The Build* factories only build the window, with no logging and no files, so tests can render
+// them; the Show* methods also log, save the report, and show it.
+// ════════════════════════════════════════════════════════════════════════════
+
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
-using System.Windows.Input;
-using System.Windows.Interop;
+using System.Windows.Controls;
 using System.Windows.Threading;
-using Microsoft.Win32;
 using Systema.Core;
 using Systema.Services;
 
@@ -15,45 +26,23 @@ namespace Systema.Views;
 
 public partial class CrashReportWindow : Window
 {
-    // ── DWM rounded corners (Windows 11) ─────────────────────────────────────
-    // AllowsTransparency was removed to stop layered-window mode from disabling
-    // MPO / Independent Flip and breaking driver-level VSync on NVIDIA. On Win11
-    // we restore the rounded-corner look via DWMWA_WINDOW_CORNER_PREFERENCE, which
-    // is a system-drawn cosmetic hint — it does NOT change the window's HWND
-    // style, never triggers layered-window composition, and is a no-op on Win10.
-    private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
-    private enum DWM_WINDOW_CORNER_PREFERENCE
-    {
-        DWMWCP_DEFAULT    = 0,
-        DWMWCP_DONOTROUND = 1,
-        DWMWCP_ROUND      = 2,
-        DWMWCP_ROUNDSMALL = 3,
-    }
-
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+    private const string CopiedText = "Copied";
 
     private string? _crashFilePath;
     private string _fullReport = string.Empty;
-    private readonly LoggerService _logger = LoggerService.Instance;
     private bool _isFatal = true;
 
     public CrashReportWindow()
     {
         InitializeComponent();
-    }
+        ThemeManager.FollowTheme(this);   // title bar light or dark with Windows
 
-    protected override void OnSourceInitialized(EventArgs e)
-    {
-        base.OnSourceInitialized(e);
-        // Best-effort rounded corners on Win11. Silently ignored on Win10 / older DWM.
-        try
+        // Windows' own title bar means the X and Alt+F4 close the window without the Close
+        // button, so the fatal shutdown happens here, on every way out.
+        Closed += (_, _) =>
         {
-            var hwnd = new WindowInteropHelper(this).Handle;
-            int pref = (int)DWM_WINDOW_CORNER_PREFERENCE.DWMWCP_ROUND;
-            DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, sizeof(int));
-        }
-        catch { /* not supported on this Windows build — leave square */ }
+            if (_isFatal) Application.Current?.Shutdown(1);
+        };
     }
 
     /// <summary>
@@ -67,16 +56,13 @@ public partial class CrashReportWindow : Window
             logger.Fatal("CrashHandler", $"[{context}] {ex?.GetType().Name}: {ex?.Message}", ex);
 
             var crashFile = logger.SaveCrashReport(ex, context);
-
-            var win = new CrashReportWindow { _isFatal = true };
-            win.Populate(ex, context, crashFile, logger.GetRecentLog(30));
-            win.ShowDialog();
+            Build(ex, context, crashFile, logger.GetRecentLog(30), fatal: true).ShowDialog();
         }
         catch
         {
             MessageBox.Show(
-                $"Systema encountered a fatal error and could not display the crash report.\n\n{ex?.Message}",
-                "Fatal Error",
+                $"Systema ran into a problem and could not show the crash report.\n\n{ex?.Message}",
+                "Systema",
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
         }
@@ -84,43 +70,26 @@ public partial class CrashReportWindow : Window
 
     /// <summary>
     /// Show a crash report from a PREVIOUS session that was recovered on startup.
-    /// Non-fatal — the app continues running after the user dismisses it.
+    /// Non-fatal: the app continues running after the user dismisses it.
     /// </summary>
     public static void ShowPreviousCrash(string report)
     {
         try
         {
-            var win = new CrashReportWindow { _isFatal = false };
-            win._fullReport = report;
-
-            var appVersion = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "?";
-            var osInfo     = GetWindowsVersionString();
-            var timestamp  = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-
-            win.SubtitleText.Text     = "Systema detected that the previous session crashed. The report below can be copied and shared with the developer.";
-            win.ErrorMessageText.Text = "The previous session was terminated abnormally (native crash — no .NET exception available).";
-            win.SystemInfoText.Text   = $"Systema v{appVersion}  ·  {osInfo}  ·  {timestamp}";
-            win.StackTraceText.Text   = report;
-            win.LogText.Text          = LoggerService.Instance.GetRecentLog(30);
-            win._crashFilePath        = CrashGuard.CrashReportPath;
-            win.CrashPathText.Text    = CrashGuard.CrashReportPath;
-            win.CrashPathText.ToolTip = CrashGuard.CrashReportPath;
-            win.CloseButton.Content   = "Dismiss";
-
-            win.ShowDialog();
+            BuildPreviousCrash(report, LoggerService.Instance.GetRecentLog(30), CrashGuard.CrashReportPath).ShowDialog();
         }
         catch
         {
             MessageBox.Show(
-                $"Previous session crash detected:\n\n{report}",
-                "Previous Crash — Systema",
+                $"Systema closed unexpectedly last time.\n\n{report}",
+                "Systema",
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);
         }
     }
 
     /// <summary>
-    /// Show the error window for a non-fatal error in any area. Closing just dismisses — app keeps running.
+    /// Show the error window for a non-fatal error in any area. Closing just dismisses it; the app keeps running.
     /// </summary>
     public static void ShowError(Exception? ex, string context)
     {
@@ -130,53 +99,90 @@ public partial class CrashReportWindow : Window
             logger.Error("ErrorHandler", $"[{context}] {ex?.GetType().Name}: {ex?.Message}", ex);
 
             var crashFile = logger.SaveCrashReport(ex, context);
-
-            var win = new CrashReportWindow { _isFatal = false };
-            win.Populate(ex, context, crashFile, logger.GetRecentLog(30));
-            win.ShowDialog();
+            Build(ex, context, crashFile, logger.GetRecentLog(30), fatal: false).ShowDialog();
         }
         catch
         {
             MessageBox.Show(
-                $"An error occurred in {context}.\n\n{ex?.Message}",
-                "Error — Systema",
+                $"Something went wrong in {context}.\n\n{ex?.Message}",
+                "Systema",
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
         }
+    }
+
+    // ── Building the window (no logging, no files) ──────────────────────────
+
+    /// <summary>The report for an exception: fatal (closing it closes Systema) or one Systema survived.</summary>
+    internal static CrashReportWindow Build(Exception? ex, string context, string crashFilePath, string recentLog, bool fatal)
+    {
+        var win = new CrashReportWindow { _isFatal = fatal };
+        win.Populate(ex, context, crashFilePath, recentLog);
+        return win;
+    }
+
+    /// <summary>The report CrashGuard kept from a session that ended in the middle of something.</summary>
+    internal static CrashReportWindow BuildPreviousCrash(string report, string recentLog, string reportPath)
+    {
+        var win = new CrashReportWindow { _isFatal = false };
+        win._fullReport    = report;
+        win._crashFilePath = reportPath;
+
+        // A warning, not an error: Systema is running fine now.
+        win.HeaderIcon.Text = "";
+        win.HeaderIcon.SetResourceReference(TextBlock.ForegroundProperty, "AccentYellowBrush");
+        win.ErrorBar.SetResourceReference(Border.BackgroundProperty, "CautionBackgroundBrush");
+
+        win.HeadingText.Text      = "Systema closed unexpectedly last time";
+        win.SubtitleText.Text     = "Its report was saved. To help get it fixed, copy the report and paste it in our Discord.";
+        win.ErrorMessageText.Text = "The last session ended while Systema was in the middle of something. There are no error details, but the report shows what it was doing.";
+        win.SystemInfoText.Text   = $"Systema v{AppVersion()}  ·  {GetWindowsVersionString()}  ·  {DateTime.Now:yyyy-MM-dd HH:mm:ss}";
+        win.StackTraceLabel.Text  = "Report";
+        win.StackTraceText.Text   = report;
+        win.LogText.Text          = string.IsNullOrWhiteSpace(recentLog) ? "No log entries yet." : recentLog;
+        win.CrashPathText.Text    = reportPath;
+        win.CrashPathText.ToolTip = reportPath;
+        win.CloseButton.Content   = "Dismiss";
+        return win;
     }
 
     private void Populate(Exception? ex, string context, string crashFilePath, string recentLog)
     {
         _crashFilePath = crashFilePath;
 
-        var appVersion = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.3.0";
+        var appVersion = AppVersion();
         var osInfo     = GetWindowsVersionString();
         var timestamp  = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
 
-        SubtitleText.Text = _isFatal
-            ? "The application has stopped working. A crash report has been saved."
-            : $"An error occurred in: {context}. The report below can be copied and shared.";
+        // Systema survived this one: say so, and closing just dismisses it. (The fatal wording is
+        // the XAML's.)
+        if (!_isFatal)
+        {
+            Title               = "Error report - Systema";
+            HeadingText.Text    = "Something went wrong";
+            SubtitleText.Text   = "Systema is still running. To help get it fixed, copy the report and paste it in our Discord.";
+            CloseButton.Content = "Dismiss";
+        }
 
         ErrorMessageText.Text = ex != null
             ? $"{ex.GetType().Name}: {ex.Message}"
-            : "The application stopped unexpectedly with no exception details.";
+            : "Systema stopped unexpectedly, with no error details.";
 
-        SystemInfoText.Text = $"Systema v{appVersion}  ·  {osInfo}  ·  {timestamp}";
+        // Where it happened leads the details line for a survived error, as the subtitle used to say.
+        SystemInfoText.Text = _isFatal
+            ? $"Systema v{appVersion}  ·  {osInfo}  ·  {timestamp}"
+            : $"{Place(context)}  ·  Systema v{appVersion}  ·  {osInfo}  ·  {timestamp}";
 
         StackTraceText.Text = ex != null
             ? BuildStackTrace(ex)
-            : "(No stack trace available)";
+            : "No stack trace was recorded.";
 
         LogText.Text = string.IsNullOrWhiteSpace(recentLog)
-            ? "(No log entries available)"
+            ? "No log entries yet."
             : recentLog;
 
         CrashPathText.Text    = crashFilePath;
         CrashPathText.ToolTip = crashFilePath;
-
-        // Non-fatal: change the close button to "Dismiss" so it's clear the app keeps running
-        if (!_isFatal)
-            CloseButton.Content = "Dismiss";
 
         // Pre-build the clipboard report
         _fullReport = BuildFullReport(ex, context, crashFilePath, recentLog, osInfo, appVersion, timestamp);
@@ -184,12 +190,18 @@ public partial class CrashReportWindow : Window
         // Auto-scroll recent activity log to bottom
         Loaded += (_, _) =>
         {
-            if (LogText.Parent is System.Windows.Controls.ScrollViewer sv)
+            if (LogText.Parent is ScrollViewer sv)
                 sv.ScrollToEnd();
         };
     }
 
     // ── Helpers ─────────────────────────────────────────────────────────────
+
+    private static string AppVersion() =>
+        Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "?";
+
+    /// <summary>Where a survived error happened, readable: "Memory — Load Error" shows as "Memory, Load Error".</summary>
+    internal static string Place(string context) => context.Replace(" — ", ", ");
 
     private static string BuildStackTrace(Exception ex)
     {
@@ -218,24 +230,8 @@ public partial class CrashReportWindow : Window
         return sb.ToString().TrimEnd();
     }
 
-    private static string GetWindowsVersionString()
-    {
-        try
-        {
-            using var key = Registry.LocalMachine.OpenSubKey(
-                @"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
-            if (key != null)
-            {
-                var productName    = key.GetValue("ProductName")      as string ?? "Windows";
-                var displayVersion = key.GetValue("DisplayVersion")   as string ?? string.Empty;
-                var build          = key.GetValue("CurrentBuildNumber") as string ?? string.Empty;
-                var result = $"{productName} {displayVersion} (Build {build})".Trim();
-                return result;
-            }
-        }
-        catch { }
-        return Environment.OSVersion.VersionString;
-    }
+    // Read as it is, ProductName says "Windows 10" on Windows 11 (Core/WindowsVersion.cs).
+    private static string GetWindowsVersionString() => WindowsVersion.Describe();
 
     private static string BuildFullReport(
         Exception? ex, string context, string crashFilePath,
@@ -308,22 +304,23 @@ public partial class CrashReportWindow : Window
             if (string.IsNullOrEmpty(_fullReport)) return;
 
             System.Windows.Clipboard.SetText(_fullReport);
-
-            // Briefly show "Copied!" confirmation on the button
-            var btn = (System.Windows.Controls.Button)sender;
-            var original = btn.Content;
-            btn.Content = "✓ Copied!";
-            var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
-            timer.Tick += (_, _) => { btn.Content = original; timer.Stop(); };
-            timer.Start();
+            if (sender is System.Windows.Controls.Button btn) ShowCopied(btn);
         }
         catch { }
     }
 
-    private void TitleBar_MouseDown(object sender, MouseButtonEventArgs e)
+    // The button says "Copied" for 2 seconds, in its own colours: a plain word, the way Windows
+    // confirms a copy. A second click while it says so changes nothing, so it always comes back.
+    private static void ShowCopied(System.Windows.Controls.Button btn)
     {
-        if (e.ButtonState == MouseButtonState.Pressed)
-            DragMove();
+        if (Equals(btn.Content, CopiedText)) return;
+
+        var original = btn.Content;
+        btn.Content = CopiedText;
+
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        timer.Tick += (_, _) => { btn.Content = original; timer.Stop(); };
+        timer.Start();
     }
 
     private void OpenLogsFolder_Click(object sender, RoutedEventArgs e)
@@ -349,11 +346,9 @@ public partial class CrashReportWindow : Window
         catch { }
     }
 
+    // A fatal report shuts Systema down in its Closed handler (see the constructor).
     private void Close_Click(object sender, RoutedEventArgs e)
     {
-        if (_isFatal)
-            Application.Current?.Shutdown(1);
-        else
-            Close();
+        Close();
     }
 }

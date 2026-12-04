@@ -37,6 +37,257 @@ public class SystemStabilityService
 {
     private static readonly LoggerService Log = LoggerService.Instance;
 
+    // ── What each engine tweak replaced ──────────────────────────────────────
+    // Every tweak used to write its value over whatever was there, and turning it off wrote the
+    // Windows default back. So turning the engine off (or uninstalling) reset things people had
+    // set themselves: Fast Startup and hibernation came back on for dual-booters and for anyone
+    // who had turned hibernation off to free disk space.
+    //
+    // Now the first time a tweak changes a value it records what was there (or that nothing was)
+    // under HKCU\Software\Systema\EngineDefaults, and turning it off puts exactly that back. Two
+    // safety rules:
+    //   * Only a value that still holds Systema's setting is touched on the way out. If the user
+    //     or Windows has changed it since, it is theirs to keep.
+    //   * With no record (an older version applied it), the Windows default goes back, which is
+    //     what every version did before.
+    internal const string OriginalsKey  = @"Software\Systema\EngineDefaults";   // HKCU, undo data
+    internal const string AbsentMarker  = "\u0001absent";    // the value didn't exist
+    internal const string UnknownMarker = "\u0001unknown";   // it already held Systema's setting
+
+    internal enum Hive { LocalMachine, CurrentUser, Users }
+
+    /// <summary>One registry value a tweak writes, and the Windows default used when nothing
+    /// better is known (null = Windows ships without the value).</summary>
+    internal sealed record TweakValue(Hive Hive, string Path, string Name, object Value,
+                                      RegistryValueKind Kind, object? WindowsDefault)
+    {
+        /// <summary>Values older versions of the same tweak wrote. Still Systema's, not the user's:
+        /// a PC upgrading from one of them must not have that value recorded as its original.</summary>
+        public object[] PreviousValues { get; init; } = Array.Empty<object>();
+
+        /// <summary>True when <paramref name="live"/> is a value Systema writes or wrote here.</summary>
+        public bool IsSystemas(object? live) =>
+            SameValue(live, Value) || PreviousValues.Any(p => SameValue(live, p));
+    }
+
+    internal enum RestoreOutcome { PutBack, WindowsDefault, LeftAlone }
+
+    private static RegistryKey RootOf(Hive hive) => hive switch
+    {
+        Hive.LocalMachine => Registry.LocalMachine,
+        Hive.Users        => Registry.Users,
+        _                 => Registry.CurrentUser,
+    };
+
+    internal static string RecordName(TweakValue v) => $@"{v.Hive}\{v.Path}\{v.Name}";
+
+    /// <summary>Same setting, whatever the stored type: DWORD 1 and string "1" both mean 1.</summary>
+    internal static bool SameValue(object? a, object? b) =>
+        a != null && b != null &&
+        string.Equals(Convert.ToString(a, System.Globalization.CultureInfo.InvariantCulture),
+                      Convert.ToString(b, System.Globalization.CultureInfo.InvariantCulture),
+                      StringComparison.Ordinal);
+
+    internal static object? ReadLive(TweakValue v)
+    {
+        using var key = RootOf(v.Hive).OpenSubKey(v.Path);
+        return key?.GetValue(v.Name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+    }
+
+    /// <summary>
+    /// What to record before a tweak first replaces <paramref name="live"/>: the value itself, or
+    /// <see cref="AbsentMarker"/> when there was none.
+    /// <para>
+    /// A value that already equals Systema's setting is the hard case. On a fresh install it is the
+    /// user's own (a dual-booter's Fast Startup already off), so it is recorded as the original and
+    /// goes back exactly. Only on the first run after <paramref name="upgradingWithoutRecords"/>
+    /// (an older version applied the tweaks and kept no record) is it most likely Systema's own,
+    /// so <see cref="UnknownMarker"/> is recorded and the Windows default goes back, as before.
+    /// </para>
+    /// </summary>
+    internal static object RecordFor(object? live, object tweakValue, bool upgradingWithoutRecords) =>
+        live == null                                           ? AbsentMarker
+      : upgradingWithoutRecords && SameValue(live, tweakValue) ? UnknownMarker
+      :                                                          live;
+
+    /// <summary>The same, counting the tweak's older values as Systema's too.</summary>
+    internal static object RecordFor(object? live, TweakValue v, bool upgradingWithoutRecords) =>
+        live == null                                  ? AbsentMarker
+      : upgradingWithoutRecords && v.IsSystemas(live) ? UnknownMarker
+      :                                                 live;
+
+    /// <summary>
+    /// True for this whole process when it is the first run after upgrading from a version that
+    /// applied engine tweaks without recording originals: no records exist yet, but an older
+    /// version's engine settings do. Decided once, before the first record is written.
+    /// </summary>
+    private static readonly Lazy<bool> UpgradingWithoutRecords = new(() =>
+    {
+        try
+        {
+            using var store = Registry.CurrentUser.OpenSubKey(OriginalsKey);
+            if (store != null) return false;   // records already exist: past the upgrade
+            using var engine = Registry.CurrentUser.OpenSubKey(@"SOFTWARE\Systema\TaskSleep");
+            return engine != null && new[] { "ForegroundBoostEnabled", "FasterShutdownEnabled", "FastStartupOffEnabled" }
+                .Any(n => engine.GetValue(n) != null);
+        }
+        catch { return false; }
+    });
+
+    /// <summary>Records what the value is now, once. The first record wins, so re-applying the
+    /// tweak later never records Systema's own setting as the original.</summary>
+    private static void RecordOriginal(TweakValue v)
+    {
+        bool upgrading = UpgradingWithoutRecords.Value;   // before the store below may create the key
+        RecordOriginalIn(OriginalsKey, v, upgrading);
+    }
+
+    /// <summary>
+    /// The same record, kept in <paramref name="storeKey"/> (HKCU). Other features that replace
+    /// registry values use it with a store of their own (No Telemetry Pro and "Disable suggestions
+    /// &amp; nags" use <see cref="PolicyOriginalsKey"/>), so their records can't make the engine's
+    /// upgrade check think its own records already exist.
+    /// </summary>
+    internal static void RecordOriginalIn(string storeKey, TweakValue v, bool upgradingWithoutRecords)
+    {
+        using var store = Registry.CurrentUser.CreateSubKey(storeKey, writable: true);
+        string id = RecordName(v);
+        if (store.GetValue(id) != null) return;
+
+        using var key  = RootOf(v.Hive).OpenSubKey(v.Path);
+        object?   live = key?.GetValue(v.Name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+        object    rec  = RecordFor(live, v, upgradingWithoutRecords);
+        store.SetValue(id, rec, rec is string s && (s == AbsentMarker || s == UnknownMarker)
+                                    ? RegistryValueKind.String
+                                    : key!.GetValueKind(v.Name));
+    }
+
+    /// <summary>True when <paramref name="storeKey"/> holds a record for any of <paramref name="values"/>.</summary>
+    internal static bool HasAnyRecordIn(string storeKey, IEnumerable<TweakValue> values)
+    {
+        try
+        {
+            using var store = Registry.CurrentUser.OpenSubKey(storeKey);
+            return store != null && values.Any(v => store.GetValue(RecordName(v)) != null);
+        }
+        catch { return false; }
+    }
+
+    /// <summary>HKCU store for the originals of the values No Telemetry Pro and "Disable suggestions
+    /// &amp; nags" replace (undo data: SettingsService.UndoDataSubkeys).</summary>
+    internal const string PolicyOriginalsKey = @"Software\Systema\PolicyDefaults";
+
+    /// <summary>
+    /// What's known about a feature's values (Core/FeatureOriginalsRules.cs decides): whether
+    /// <paramref name="storeKey"/> holds records for them, whether the feature was on
+    /// (<paramref name="wasOn"/>), and whether every one already holds Systema's setting.
+    /// Registry reads only; never throws.
+    /// </summary>
+    internal static FeatureOriginalsDecision FeatureOriginals(string storeKey, IReadOnlyCollection<TweakValue> values, bool wasOn)
+    {
+        bool all;
+        try { all = values.All(v => v.IsSystemas(ReadLive(v))); }
+        catch { all = false; }
+        return FeatureOriginalsRules.Decide(new FeatureOriginalsFacts(HasAnyRecordIn(storeKey, values), wasOn, all));
+    }
+
+    internal static void WriteValue(TweakValue v, object? data, RegistryValueKind kind)
+    {
+        if (data == null)
+        {
+            // Removing: a key that isn't there has nothing to remove, so it isn't created (an empty
+            // policy key, like Edge's, is no use to anyone).
+            using var existing = RootOf(v.Hive).OpenSubKey(v.Path, writable: true);
+            existing?.DeleteValue(v.Name, throwOnMissingValue: false);
+            return;
+        }
+        using var key = RootOf(v.Hive).CreateSubKey(v.Path, writable: true);
+        key.SetValue(v.Name, data, kind);
+    }
+
+    /// <summary>Records the original (first time only), then writes Systema's setting.</summary>
+    private static void ApplyValue(TweakValue v)
+    {
+        RecordOriginal(v);
+        WriteValue(v, v.Value, v.Kind);
+    }
+
+    /// <summary>
+    /// What turning a tweak off should do with one value. Pure, so the rules are testable:
+    /// a value no longer holding Systema's setting is left alone; otherwise the recorded original
+    /// goes back, or the Windows default when there is no usable record.
+    /// </summary>
+    internal static (RestoreOutcome Outcome, object? Data) PlanRestore(object? live, object? record, TweakValue v)
+    {
+        if (!v.IsSystemas(live))                            return (RestoreOutcome.LeftAlone, null);
+        if (record is string s && s == AbsentMarker)        return (RestoreOutcome.PutBack, null);
+        if (record != null && !(record is string u && u == UnknownMarker))
+                                                            return (RestoreOutcome.PutBack, record);
+        return (RestoreOutcome.WindowsDefault, v.WindowsDefault);
+    }
+
+    /// <summary>Puts back what the tweak replaced (see <see cref="PlanRestore"/>) and drops the record.</summary>
+    private static RestoreOutcome RestoreValue(TweakValue v) => RestoreValueIn(OriginalsKey, v);
+
+    /// <summary>The same, with the record kept in <paramref name="storeKey"/>.</summary>
+    internal static RestoreOutcome RestoreValueIn(string storeKey, TweakValue v)
+    {
+        using var store  = Registry.CurrentUser.OpenSubKey(storeKey, writable: true);
+        string    id     = RecordName(v);
+        object?   record = store?.GetValue(id, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+
+        var (outcome, data) = PlanRestore(ReadLive(v), record, v);
+        if (outcome != RestoreOutcome.LeftAlone)
+        {
+            // A recorded original goes back with its own type (DWORD, SZ, EXPAND_SZ...); the
+            // Windows default uses the tweak's type.
+            var kind = outcome == RestoreOutcome.PutBack && data != null ? store!.GetValueKind(id) : v.Kind;
+            WriteValue(v, data, kind);
+        }
+        store?.DeleteValue(id, throwOnMissingValue: false);
+        return outcome;
+    }
+
+    internal static string Describe(RestoreOutcome o) => o switch
+    {
+        RestoreOutcome.PutBack        => "put back",
+        RestoreOutcome.WindowsDefault => "set to the Windows default",
+        _                             => "left as it is (changed since)",
+    };
+
+    /// <summary>Applies every value of a tweak, recording the originals first.</summary>
+    private static TweakResult ApplyTweak(string what, string okMessage, params TweakValue[] values)
+    {
+        try
+        {
+            foreach (var v in values) ApplyValue(v);
+            Log.Info("SystemStability", $"{what} on ({string.Join(", ", values.Select(v => $"{v.Name}={v.Value}"))})");
+            return TweakResult.Ok(okMessage);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("SystemStability", $"{what}: apply failed", ex);
+            return TweakResult.FromException(ex);
+        }
+    }
+
+    /// <summary>Turns a tweak off value by value (see <see cref="RestoreValue"/>).</summary>
+    private static TweakResult RestoreTweak(string what, string okMessage, params TweakValue[] values)
+    {
+        try
+        {
+            var parts = new List<string>();
+            foreach (var v in values) parts.Add($"{v.Name} {Describe(RestoreValue(v))}");
+            Log.Info("SystemStability", $"{what} off: {string.Join(", ", parts)}");
+            return TweakResult.Ok(okMessage);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("SystemStability", $"{what}: restore failed", ex);
+            return TweakResult.FromException(ex);
+        }
+    }
+
     // ── Fast Startup ──────────────────────────────────────────────────────────
 
     private const string HiberbootKey =
@@ -74,63 +325,30 @@ public class SystemStabilityService
     /// coexist. If HiberbootEnabled ever flips back, the System Tweaks reinforce re-applies it.
     /// </para>
     /// </summary>
-    public Task<TweakResult> DisableFastStartupAsync() => Task.Run(() =>
-    {
-        try
-        {
-            using var key = Registry.LocalMachine.OpenSubKey(HiberbootKey, writable: true);
-            key?.SetValue("HiberbootEnabled", 0, RegistryValueKind.DWord);
+    internal static readonly TweakValue FastStartupOff =
+        new(Hive.LocalMachine, HiberbootKey, "HiberbootEnabled", 0, RegistryValueKind.DWord, WindowsDefault: 1);
 
-            Log.Info("SystemStability", "Fast Startup disabled (HiberbootEnabled=0; hibernate left intact)");
-            return TweakResult.Ok(
-                "Fast Startup disabled. Windows will perform a full shutdown each time, " +
-                "improving driver stability and ensuring firmware updates apply correctly.");
-        }
-        catch (Exception ex)
-        {
-            Log.Error("SystemStability", "DisableFastStartup failed", ex);
-            return TweakResult.FromException(ex);
-        }
-    });
+    public Task<TweakResult> DisableFastStartupAsync() => Task.Run(() =>
+        ApplyTweak("Fast Startup off (hibernate left intact)",
+            "Fast Startup disabled. Windows will perform a full shutdown each time, " +
+            "improving driver stability and ensuring firmware updates apply correctly.",
+            FastStartupOff));
 
     /// <summary>
-    /// Re-enables Fast Startup by setting the registry value and re-enabling hibernation.
+    /// Stops disabling Fast Startup: HiberbootEnabled goes back to what it was before Systema
+    /// changed it (so it stays off for someone who had it off, a dual-booter for example).
+    /// <para>
+    /// Hibernation is never touched, in either direction. This used to run
+    /// <c>powercfg /hibernate on</c>, which recreated a multi-GB hiberfil.sys for people who had
+    /// turned hibernation off on purpose; and <c>/hibernate off</c> must never come back either
+    /// (it broke Sleep → Hibernate). Fast Startup only works with hibernation on, so if it is off,
+    /// this changes nothing anyone can see, which matches what they had.
+    /// </para>
     /// </summary>
     public Task<TweakResult> EnableFastStartupAsync() => Task.Run(() =>
-    {
-        try
-        {
-            // 1. Re-enable hibernation first (required for fast startup)
-            var psi = new ProcessStartInfo
-            {
-                FileName        = "powercfg.exe",
-                Arguments       = "/hibernate on",
-                UseShellExecute = false,
-                CreateNoWindow  = true,
-            };
-            using var proc = Process.Start(psi);
-            proc?.WaitForExit(10_000);
-
-            // 2. Set the registry value
-            try
-            {
-                using var key = Registry.LocalMachine.OpenSubKey(HiberbootKey, writable: true);
-                key?.SetValue("HiberbootEnabled", 1, RegistryValueKind.DWord);
-            }
-            catch (Exception ex)
-            {
-                Log.Warn("SystemStability", $"HiberbootEnabled registry write failed: {ex.Message}");
-            }
-
-            Log.Info("SystemStability", "Fast Startup re-enabled (HiberbootEnabled=1 + powercfg /hibernate on)");
-            return TweakResult.Ok("Fast Startup re-enabled.");
-        }
-        catch (Exception ex)
-        {
-            Log.Error("SystemStability", "EnableFastStartup failed", ex);
-            return TweakResult.FromException(ex);
-        }
-    });
+        RestoreTweak("Fast Startup off",
+            "Fast Startup is back to how it was before Systema changed it.",
+            FastStartupOff));
 
     // ── Responsiveness: Foreground Priority Boost ─────────────────────────────
     //
@@ -163,66 +381,55 @@ public class SystemStabilityService
         }
     }
 
-    public Task<TweakResult> EnableForegroundBoostAsync() => Task.Run(() =>
-    {
-        try
-        {
-            using var key = Registry.LocalMachine.OpenSubKey(PriorityControlKey, writable: true);
-            if (key == null)
-                return TweakResult.Fail("Could not open PriorityControl key. Run Systema as Administrator.");
-            key.SetValue("Win32PrioritySeparation", ForegroundBoostValue, RegistryValueKind.DWord);
-            Log.Info("SystemStability", $"Foreground priority boost enabled (Win32PrioritySeparation={ForegroundBoostValue})");
-            return TweakResult.Ok("Foreground priority boost enabled — the active window now gets more CPU time.");
-        }
-        catch (Exception ex)
-        {
-            Log.Error("SystemStability", "EnableForegroundBoost failed", ex);
-            return TweakResult.FromException(ex);
-        }
-    });
+    internal static readonly TweakValue ForegroundBoost =
+        new(Hive.LocalMachine, PriorityControlKey, "Win32PrioritySeparation", ForegroundBoostValue,
+            RegistryValueKind.DWord, WindowsDefault: PrioritySeparationDefault);
 
-    /// <summary>Restores the Windows default (Win32PrioritySeparation = 2).</summary>
+    public Task<TweakResult> EnableForegroundBoostAsync() => Task.Run(() =>
+        ApplyTweak("Foreground priority boost",
+            "Foreground priority boost enabled — the active window now gets more CPU time.",
+            ForegroundBoost));
+
+    /// <summary>Puts back the setting that was there before (Windows default 2 when unknown).</summary>
     public Task<TweakResult> DisableForegroundBoostAsync() => Task.Run(() =>
-    {
-        try
-        {
-            using var key = Registry.LocalMachine.OpenSubKey(PriorityControlKey, writable: true);
-            key?.SetValue("Win32PrioritySeparation", PrioritySeparationDefault, RegistryValueKind.DWord);
-            Log.Info("SystemStability", $"Foreground priority boost disabled (Win32PrioritySeparation={PrioritySeparationDefault} — Windows default)");
-            return TweakResult.Ok("Foreground priority boost disabled — restored Windows default.");
-        }
-        catch (Exception ex)
-        {
-            Log.Error("SystemStability", "DisableForegroundBoost failed", ex);
-            return TweakResult.FromException(ex);
-        }
-    });
+        RestoreTweak("Foreground priority boost",
+            "Foreground priority boost off. Your previous setting is back.",
+            ForegroundBoost));
 
     // ── Maximum System Responsiveness (MMCSS SystemResponsiveness) ─────────────
     // HKLM\...\Multimedia\SystemProfile\SystemResponsiveness sets the percentage of
     // CPU the MMCSS scheduler reserves for low-priority / background work. The Windows
-    // desktop default is 20. Lowering it to 0 hands that reserve to multimedia and
+    // desktop default is 20. Lowering it hands that reserve to multimedia and
     // foreground work, which can steady frame pacing under load. Requires a restart.
+    //
+    // 10, NOT 0 (0.7.393). Microsoft's MMCSS documentation: "Values below 10 and above 100 are
+    // clamped to 20." Systema wrote 0, so the switch did nothing: on the dev PC the registry held
+    // 0 and MMCSS itself reported 20 (AvQuerySystemResponsiveness, after a restart). 10 is the
+    // fastest value Windows honours. An older Windows Embedded page says 0 was treated as 10;
+    // either way 10 is the fastest, so 10 is right on every build. 0 stays one of Systema's own
+    // values (PreviousValues), so upgrading PCs are moved to 10 and turning it off still works.
     //
     // HISTORICAL NOTE: Systema previously refused this value and actively healed any
     // 0 back to 20, because on older Windows builds 0 starved MMCSS's DWM presentation
     // boost and broke VSync / NVIDIA MPO. Per the user (2026-06-11) newer Windows
     // builds no longer regress, so it is offered here as an explicit, reversible,
-    // opt-in System Tweak. GameBooster's old auto-heal now ADOPTS an existing 0 as the
-    // user's choice instead of overwriting it (see GameBoosterService) — honouring the
+    // opt-in System Tweak. GameBooster's old auto-heal now ADOPTS an existing 0 or 10 as
+    // the user's choice instead of overwriting it (see GameBoosterService) — honouring the
     // "reflect current Windows state, never change it on launch" requirement.
     private const string MmSystemProfileKey =
         @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile";
     private const int SystemResponsivenessDefault = 20; // Windows desktop default
-    private const int SystemResponsivenessMax     = 0;  // 0 = give multimedia 100% of the quanta
+    internal const int SystemResponsivenessFastest = 10; // the lowest Windows honours (below 10 = 20)
+    private const int SystemResponsivenessOld      = 0;  // what older versions wrote (Windows used 20)
 
-    /// <summary>True when SystemResponsiveness is 0 (maximum responsiveness applied).</summary>
+    /// <summary>True when SystemResponsiveness is 10, the fastest Windows allows. An older
+    /// version's 0 reads as off, so the engine and Auto Pilot move it to 10.</summary>
     public bool IsMaxResponsivenessEnabled()
     {
         try
         {
             using var key = Registry.LocalMachine.OpenSubKey(MmSystemProfileKey);
-            return key?.GetValue("SystemResponsiveness") is int v && v == SystemResponsivenessMax;
+            return key?.GetValue("SystemResponsiveness") is int v && v == SystemResponsivenessFastest;
         }
         catch (Exception ex)
         {
@@ -231,46 +438,64 @@ public class SystemStabilityService
         }
     }
 
+    /// <summary>
+    /// The SystemResponsiveness Windows is actually using, asked of MMCSS itself (it reads the
+    /// registry once, at startup). Asked once per run: a throwaway thread joins the "Games" task
+    /// and asks. Null when Windows won't say.
+    /// </summary>
+    public int? EffectiveSystemResponsiveness() => _effectiveResponsiveness.Value;
+
+    private static readonly Lazy<int?> _effectiveResponsiveness = new(() =>
+    {
+        int? result = null;
+        var t = new Thread(() =>
+        {
+            try
+            {
+                uint index = 0;
+                IntPtr h = AvSetMmThreadCharacteristicsW("Games", ref index);
+                if (h == IntPtr.Zero) return;
+                try { if (AvQuerySystemResponsiveness(h, out uint v)) result = (int)v; }
+                finally { AvRevertMmThreadCharacteristics(h); }
+            }
+            catch { /* avrt missing or refused: unknown */ }
+        }) { IsBackground = true };
+        t.Start();
+        t.Join(TimeSpan.FromSeconds(2));
+        return result;
+    });
+
+    [System.Runtime.InteropServices.DllImport("avrt.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr AvSetMmThreadCharacteristicsW(string taskName, ref uint taskIndex);
+
+    [System.Runtime.InteropServices.DllImport("avrt.dll", SetLastError = true)]
+    private static extern bool AvQuerySystemResponsiveness(IntPtr avrtHandle, out uint systemResponsivenessValue);
+
+    [System.Runtime.InteropServices.DllImport("avrt.dll", SetLastError = true)]
+    private static extern bool AvRevertMmThreadCharacteristics(IntPtr avrtHandle);
+
+    internal static readonly TweakValue MaxResponsiveness =
+        new(Hive.LocalMachine, MmSystemProfileKey, "SystemResponsiveness", SystemResponsivenessFastest,
+            RegistryValueKind.DWord, WindowsDefault: SystemResponsivenessDefault)
+        {
+            PreviousValues = new object[] { SystemResponsivenessOld },
+        };
+
     public Task<TweakResult> EnableMaxResponsivenessAsync() => Task.Run(() =>
-    {
-        try
-        {
-            using var key = Registry.LocalMachine.OpenSubKey(MmSystemProfileKey, writable: true);
-            if (key == null)
-                return TweakResult.Fail("Could not open Multimedia\\SystemProfile key. Run Systema as Administrator.");
-            key.SetValue("SystemResponsiveness", SystemResponsivenessMax, RegistryValueKind.DWord);
-            Log.Info("SystemStability", "Maximum system responsiveness enabled (SystemResponsiveness=0)");
-            return TweakResult.Ok("Maximum responsiveness enabled (SystemResponsiveness = 0). Restart your PC to apply.");
-        }
-        catch (Exception ex)
-        {
-            Log.Error("SystemStability", "EnableMaxResponsiveness failed", ex);
-            return TweakResult.FromException(ex);
-        }
-    });
+        ApplyTweak("Maximum system responsiveness",
+            "Maximum responsiveness on: SystemResponsiveness = 10, the fastest Windows allows. Restart your PC to apply.",
+            MaxResponsiveness));
 
-    /// <summary>Restores the Windows default (SystemResponsiveness = 20).</summary>
+    /// <summary>Puts back the setting that was there before (Windows default 20 when unknown).</summary>
     public Task<TweakResult> DisableMaxResponsivenessAsync() => Task.Run(() =>
-    {
-        try
-        {
-            using var key = Registry.LocalMachine.OpenSubKey(MmSystemProfileKey, writable: true);
-            key?.SetValue("SystemResponsiveness", SystemResponsivenessDefault, RegistryValueKind.DWord);
-            Log.Info("SystemStability", $"Maximum system responsiveness disabled (SystemResponsiveness={SystemResponsivenessDefault} — Windows default)");
-            return TweakResult.Ok($"Restored Windows default (SystemResponsiveness = {SystemResponsivenessDefault}). Restart your PC to apply.");
-        }
-        catch (Exception ex)
-        {
-            Log.Error("SystemStability", "DisableMaxResponsiveness failed", ex);
-            return TweakResult.FromException(ex);
-        }
-    });
+        RestoreTweak("Maximum system responsiveness",
+            "Maximum responsiveness off. Your previous setting is back. Restart your PC to apply.",
+            MaxResponsiveness));
 
-    // ── Instant App Focus (ForegroundLockTimeout) ─────────────────────────────
-    // Windows makes a freshly-launched app "wait its turn" before it can take the
-    // foreground (ForegroundLockTimeout — default 200000 ms). Setting it to 0 lets
-    // the app you just launched come to the front immediately, so it feels snappier.
-    // HKCU value, no admin needed, applied live via SystemParametersInfo, reversible.
+    // ── Instant App Focus (ForegroundLockTimeout), RETIRED 0.7.393 ────────────
+    // It set ForegroundLockTimeout (default 200000 ms) to 0, claiming launched apps would come to
+    // the front sooner. An app you launch may always take the foreground, so it gave launches
+    // nothing; 0 only lets any app take focus while you type (see RetireDeadTweaksAsync).
     private const string DesktopKey = @"Control Panel\Desktop";
     private const int    ForegroundLockDefault = 0x30D40; // 200000 ms (Windows default)
     private const uint   SPI_SETFOREGROUNDLOCKTIMEOUT = 0x2001;
@@ -298,30 +523,39 @@ public class SystemStabilityService
         }
     }
 
-    public Task<TweakResult> EnableInstantAppFocusAsync() => Task.Run(() =>
-        SetForegroundLock(0, "Instant app focus enabled — apps you launch now come to the front immediately."));
+    internal static readonly TweakValue InstantAppFocus =
+        new(Hive.CurrentUser, DesktopKey, "ForegroundLockTimeout", 0, RegistryValueKind.DWord,
+            WindowsDefault: ForegroundLockDefault);
 
-    /// <summary>Restores the Windows default (ForegroundLockTimeout = 200000 ms).</summary>
+    // Retired in 0.7.393 (see RetireDeadTweaksAsync): there's no way to turn it on any more. The
+    // reading and the putting back stay, for the retirement and for uninstall.
+
+    /// <summary>Puts back the setting that was there before (Windows default 200000 ms when unknown).</summary>
     public Task<TweakResult> DisableInstantAppFocusAsync() => Task.Run(() =>
-        SetForegroundLock(ForegroundLockDefault, "Instant app focus disabled — restored Windows default."));
+    {
+        var result = RestoreTweak("Instant app focus",
+            "Instant app focus off. Your previous setting is back.",
+            InstantAppFocus);
+        ApplyForegroundLockLive();
+        return result;
+    });
 
-    private TweakResult SetForegroundLock(int timeout, string okMsg)
+    /// <summary>
+    /// Tells Windows the current ForegroundLockTimeout so it applies without signing out. Only
+    /// SPIF_SENDCHANGE, not SPIF_UPDATEINIFILE: the registry already holds the right value (or,
+    /// when the original was "no value", none), and the ini flag would write one back.
+    /// </summary>
+    private static void ApplyForegroundLockLive()
     {
         try
         {
-            using (var key = Registry.CurrentUser.CreateSubKey(DesktopKey, writable: true))
-                key?.SetValue("ForegroundLockTimeout", timeout, RegistryValueKind.DWord);
-            // Apply live (and persist to the user profile) so no re-login is needed.
-            SystemParametersInfo(SPI_SETFOREGROUNDLOCKTIMEOUT, 0, new UIntPtr((uint)timeout),
-                                 SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
-            Log.Info("SystemStability", $"ForegroundLockTimeout set to {timeout}");
-            return TweakResult.Ok(okMsg);
+            var live = ReadLive(InstantAppFocus);
+            int timeout = live is int i ? i
+                        : live is string s && int.TryParse(s, out int p) ? p
+                        : ForegroundLockDefault;
+            SystemParametersInfo(SPI_SETFOREGROUNDLOCKTIMEOUT, 0, new UIntPtr((uint)timeout), SPIF_SENDCHANGE);
         }
-        catch (Exception ex)
-        {
-            Log.Error("SystemStability", "SetForegroundLock failed", ex);
-            return TweakResult.FromException(ex);
-        }
+        catch (Exception ex) { Log.Warn("SystemStability", $"ForegroundLockTimeout live apply failed: {ex.Message}"); }
     }
 
     // ── Instant Startup Apps (StartupDelayInMSec) ─────────────────────────────
@@ -348,15 +582,15 @@ public class SystemStabilityService
         }
     }
 
+    internal static readonly TweakValue InstantStartupApps =
+        new(Hive.CurrentUser, StartupSerializeKey, "StartupDelayInMSec", 0, RegistryValueKind.DWord,
+            WindowsDefault: null);
+
     public Task<TweakResult> EnableInstantStartupAppsAsync() => Task.Run(() =>
     {
         try
         {
-            using (var key = Registry.CurrentUser.CreateSubKey(StartupSerializeKey, writable: true))
-            {
-                if (key == null) return TweakResult.Fail("Could not open the Explorer Serialize key.");
-                key.SetValue("StartupDelayInMSec", 0, RegistryValueKind.DWord);
-            }
+            ApplyValue(InstantStartupApps);
             // Verify it actually persisted. Explorer OWNS the Serialize key and
             // actively rewrites it during the logon sequence — if Systema applies this
             // while auto-launching mid-logon, Explorer clobbers our value moments later.
@@ -376,22 +610,12 @@ public class SystemStabilityService
         }
     });
 
-    /// <summary>Restores the Windows default startup-app settle delay (deletes StartupDelayInMSec).</summary>
+    /// <summary>Puts back the startup-app delay that was there before (the Windows default, no
+    /// StartupDelayInMSec value, when unknown).</summary>
     public Task<TweakResult> DisableInstantStartupAppsAsync() => Task.Run(() =>
-    {
-        try
-        {
-            using (var key = Registry.CurrentUser.OpenSubKey(StartupSerializeKey, writable: true))
-                key?.DeleteValue("StartupDelayInMSec", throwOnMissingValue: false);
-            Log.Info("SystemStability", "StartupDelayInMSec removed — restored Windows default startup delay.");
-            return TweakResult.Ok("Startup app delay restored to the Windows default.");
-        }
-        catch (Exception ex)
-        {
-            Log.Error("SystemStability", "DisableInstantStartupApps failed", ex);
-            return TweakResult.FromException(ex);
-        }
-    });
+        RestoreTweak("Instant startup apps",
+            "Startup app delay is back to how it was.",
+            InstantStartupApps));
 
     // ── Network Throttling off (reinforces Maximum System Responsiveness) ──────
     // Windows throttles networking to ~10 packets/ms while any multimedia is playing
@@ -417,40 +641,20 @@ public class SystemStabilityService
         }
     }
 
-    public Task<TweakResult> EnableNetworkThrottlingOffAsync() => Task.Run(() =>
-    {
-        try
-        {
-            using var key = Registry.LocalMachine.OpenSubKey(MmSystemProfileKey, writable: true);
-            if (key == null)
-                return TweakResult.Fail("Could not open Multimedia\\SystemProfile key. Run Systema as Administrator.");
-            key.SetValue("NetworkThrottlingIndex", NetworkThrottlingDisabled, RegistryValueKind.DWord);
-            Log.Info("SystemStability", "Network throttling disabled (NetworkThrottlingIndex=0xFFFFFFFF)");
-            return TweakResult.Ok("Network throttling off — full network throughput for the foreground app. Restart to apply.");
-        }
-        catch (Exception ex)
-        {
-            Log.Error("SystemStability", "EnableNetworkThrottlingOff failed", ex);
-            return TweakResult.FromException(ex);
-        }
-    });
+    internal static readonly TweakValue NetworkThrottlingOff =
+        new(Hive.LocalMachine, MmSystemProfileKey, "NetworkThrottlingIndex", NetworkThrottlingDisabled,
+            RegistryValueKind.DWord, WindowsDefault: NetworkThrottlingDefault);
 
-    /// <summary>Restores the Windows default (NetworkThrottlingIndex = 10).</summary>
+    public Task<TweakResult> EnableNetworkThrottlingOffAsync() => Task.Run(() =>
+        ApplyTweak("Network throttling off",
+            "Network throttling off — full network throughput for the foreground app. Restart to apply.",
+            NetworkThrottlingOff));
+
+    /// <summary>Puts back the setting that was there before (Windows default 10 when unknown).</summary>
     public Task<TweakResult> DisableNetworkThrottlingOffAsync() => Task.Run(() =>
-    {
-        try
-        {
-            using var key = Registry.LocalMachine.OpenSubKey(MmSystemProfileKey, writable: true);
-            key?.SetValue("NetworkThrottlingIndex", NetworkThrottlingDefault, RegistryValueKind.DWord);
-            Log.Info("SystemStability", $"Network throttling restored (NetworkThrottlingIndex={NetworkThrottlingDefault} — Windows default)");
-            return TweakResult.Ok($"Network throttling restored to the Windows default ({NetworkThrottlingDefault}). Restart to apply.");
-        }
-        catch (Exception ex)
-        {
-            Log.Error("SystemStability", "DisableNetworkThrottlingOff failed", ex);
-            return TweakResult.FromException(ex);
-        }
-    });
+        RestoreTweak("Network throttling off",
+            "Network throttling is back to how it was. Restart to apply.",
+            NetworkThrottlingOff));
 
     // ── Power Throttling off (reinforces Foreground Priority Boost) ────────────
     // Windows quietly down-clocks threads it deems background to save power. Disabling
@@ -495,40 +699,23 @@ public class SystemStabilityService
 
     /// <summary>Disables Power Throttling (PowerThrottlingOff=1) on both AC and battery,
     /// so the foreground app keeps full clocks whatever the power source.</summary>
-    public Task<TweakResult> EnablePowerThrottlingOffAsync() => Task.Run(() =>
-    {
-        try
-        {
-            using var key = Registry.LocalMachine.CreateSubKey(PowerThrottlingKey, writable: true);
-            if (key == null)
-                return TweakResult.Fail("Could not open the PowerThrottling key. Run Systema as Administrator.");
-            key.SetValue("PowerThrottlingOff", 1, RegistryValueKind.DWord);
-            Log.Info("SystemStability", "Power Throttling off applied (PowerThrottlingOff=1)");
-            return TweakResult.Ok("Power Throttling off — the foreground app runs at full clock speed on AC and battery.");
-        }
-        catch (Exception ex)
-        {
-            Log.Error("SystemStability", "EnablePowerThrottlingOff failed", ex);
-            return TweakResult.FromException(ex);
-        }
-    });
+    internal static readonly TweakValue PowerThrottlingOff =
+        new(Hive.LocalMachine, PowerThrottlingKey, "PowerThrottlingOff", 1, RegistryValueKind.DWord,
+            WindowsDefault: null);
 
-    /// <summary>Restores Windows-managed Power Throttling (removes PowerThrottlingOff).</summary>
+    /// <summary>Disables Power Throttling (PowerThrottlingOff=1) on both AC and battery,
+    /// so the foreground app keeps full clocks whatever the power source.</summary>
+    public Task<TweakResult> EnablePowerThrottlingOffAsync() => Task.Run(() =>
+        ApplyTweak("Power Throttling off",
+            "Power Throttling off — the foreground app runs at full clock speed on AC and battery.",
+            PowerThrottlingOff));
+
+    /// <summary>Puts back what was there before (Windows-managed Power Throttling when there's no
+    /// record).</summary>
     public Task<TweakResult> DisablePowerThrottlingOffAsync() => Task.Run(() =>
-    {
-        try
-        {
-            using var key = Registry.LocalMachine.OpenSubKey(PowerThrottlingKey, writable: true);
-            key?.DeleteValue("PowerThrottlingOff", throwOnMissingValue: false);
-            Log.Info("SystemStability", "Power Throttling restored to Windows-managed (PowerThrottlingOff removed)");
-            return TweakResult.Ok("Power Throttling restored to the Windows default.");
-        }
-        catch (Exception ex)
-        {
-            Log.Error("SystemStability", "DisablePowerThrottlingOff failed", ex);
-            return TweakResult.FromException(ex);
-        }
-    });
+        RestoreTweak("Power Throttling off",
+            "Power Throttling is back to how it was.",
+            PowerThrottlingOff));
 
     // ── Fast app close (reinforces the "instant" feel) ────────────────────────
     // Windows waits WaitToKillAppTimeout (default 20000 ms) for an app to close on
@@ -552,38 +739,20 @@ public class SystemStabilityService
         }
     }
 
-    public Task<TweakResult> EnableFastAppCloseAsync() => Task.Run(() =>
-    {
-        try
-        {
-            using var key = Registry.CurrentUser.CreateSubKey(DesktopKey, writable: true);
-            key?.SetValue("WaitToKillAppTimeout", WaitToKillAppFast, RegistryValueKind.String);
-            Log.Info("SystemStability", $"Fast app close enabled (WaitToKillAppTimeout={WaitToKillAppFast})");
-            return TweakResult.Ok("Fast app close enabled — apps close immediately on shutdown / sign-out.");
-        }
-        catch (Exception ex)
-        {
-            Log.Error("SystemStability", "EnableFastAppClose failed", ex);
-            return TweakResult.FromException(ex);
-        }
-    });
+    internal static readonly TweakValue FastAppClose =
+        new(Hive.CurrentUser, DesktopKey, "WaitToKillAppTimeout", WaitToKillAppFast, RegistryValueKind.String,
+            WindowsDefault: WaitToKillAppDefault);
 
-    /// <summary>Restores the Windows default (WaitToKillAppTimeout = 20000 ms).</summary>
+    public Task<TweakResult> EnableFastAppCloseAsync() => Task.Run(() =>
+        ApplyTweak("Fast app close",
+            "Fast app close enabled — apps close immediately on shutdown / sign-out.",
+            FastAppClose));
+
+    /// <summary>Puts back the wait that was there before (Windows default 20000 ms when unknown).</summary>
     public Task<TweakResult> DisableFastAppCloseAsync() => Task.Run(() =>
-    {
-        try
-        {
-            using var key = Registry.CurrentUser.CreateSubKey(DesktopKey, writable: true);
-            key?.SetValue("WaitToKillAppTimeout", WaitToKillAppDefault, RegistryValueKind.String);
-            Log.Info("SystemStability", $"Fast app close disabled (WaitToKillAppTimeout={WaitToKillAppDefault} — Windows default)");
-            return TweakResult.Ok("App-close wait restored to the Windows default.");
-        }
-        catch (Exception ex)
-        {
-            Log.Error("SystemStability", "DisableFastAppClose failed", ex);
-            return TweakResult.FromException(ex);
-        }
-    });
+        RestoreTweak("Fast app close",
+            "App-close wait is back to how it was.",
+            FastAppClose));
 
     // ── Keep Kernel in RAM (DisablePagingExecutive) ───────────────────────────
     // Stops Windows paging kernel-mode code and drivers out to disk, so the system
@@ -619,57 +788,43 @@ public class SystemStabilityService
         }
     }
 
+    internal static readonly TweakValue KeepKernelInRam =
+        new(Hive.LocalMachine, MemoryManagementKey, "DisablePagingExecutive", 1, RegistryValueKind.DWord,
+            WindowsDefault: 0);
+
     public Task<TweakResult> EnableKeepKernelInRamAsync() => Task.Run(() =>
-    {
-        try
-        {
-            using var key = Registry.LocalMachine.OpenSubKey(MemoryManagementKey, writable: true);
-            if (key == null)
-                return TweakResult.Fail("Could not open Memory Management key. Run Systema as Administrator.");
-            key.SetValue("DisablePagingExecutive", 1, RegistryValueKind.DWord);
-            Log.Info("SystemStability", "Keep Kernel in RAM enabled (DisablePagingExecutive=1)");
-            return TweakResult.Ok("Kernel kept in RAM — snappier under memory load. Restart to apply.");
-        }
-        catch (Exception ex)
-        {
-            Log.Error("SystemStability", "EnableKeepKernelInRam failed", ex);
-            return TweakResult.FromException(ex);
-        }
-    });
+        ApplyTweak("Keep Kernel in RAM",
+            "Kernel kept in RAM — snappier under memory load. Restart to apply.",
+            KeepKernelInRam));
 
-    /// <summary>Restores the Windows default (DisablePagingExecutive = 0).</summary>
+    /// <summary>Puts back the setting that was there before (Windows default 0 when unknown).</summary>
     public Task<TweakResult> DisableKeepKernelInRamAsync() => Task.Run(() =>
-    {
-        try
-        {
-            using var key = Registry.LocalMachine.OpenSubKey(MemoryManagementKey, writable: true);
-            key?.SetValue("DisablePagingExecutive", 0, RegistryValueKind.DWord);
-            Log.Info("SystemStability", "Keep Kernel in RAM disabled (DisablePagingExecutive=0 — Windows default)");
-            return TweakResult.Ok("Kernel paging restored to the Windows default. Restart to apply.");
-        }
-        catch (Exception ex)
-        {
-            Log.Error("SystemStability", "DisableKeepKernelInRam failed", ex);
-            return TweakResult.FromException(ex);
-        }
-    });
+        RestoreTweak("Keep Kernel in RAM",
+            "Kernel paging is back to how it was. Restart to apply.",
+            KeepKernelInRam));
 
-    // ── Faster Shutdown (AutoEndTasks + HungAppTimeout) ───────────────────────
-    // Auto-ends apps that don't respond at shutdown / sign-out instead of showing the
-    // "this app is preventing shutdown" prompt (AutoEndTasks=1). Reinforced by trimming
-    // HungAppTimeout (how long Windows waits before deciding an app is hung) from 5000
-    // to 4000 ms — kept conservative so apps don't flicker "Not responding" in normal
-    // use. Pairs with Fast App Close (WaitToKillAppTimeout). HKCU REG_SZ, reversible.
-    private const string HungAppTimeoutFast    = "1000";
+    // ── Faster Shutdown (HungAppTimeout) ──────────────────────────────────────
+    // This used to set AutoEndTasks=1 as well, which makes Windows force-close EVERY app still
+    // open at shutdown, restart or sign-out, including one asking "Save changes?" (Word, Notepad,
+    // Paint, a game mid-save): unsaved work was lost with no prompt, on by default for everyone,
+    // a Windows Update restart included. And HungAppTimeout went to 1000 ms, so any app busy for
+    // a second was marked "Not Responding".
+    //
+    // Now it only shortens HungAppTimeout to 4000 ms (Windows' default is 5000, and 4000 is what
+    // this was always meant to be): Windows treats a frozen app as hung a second sooner, and an
+    // app with unsaved work still gets to ask. AutoEndTasks is never set, and the 1 an older
+    // version left behind is put back (see UndoLegacyAutoEndTasks). HKCU REG_SZ.
+    private const string HungAppTimeoutFast    = "4000";
     private const string HungAppTimeoutDefault = "5000";
+    private const string HungAppTimeoutOld     = "1000";   // what versions before 0.7.375 wrote
 
-    /// <summary>True when frozen apps auto-close at shutdown (AutoEndTasks = "1").</summary>
+    /// <summary>True when the hung-app wait is trimmed (HungAppTimeout = 4000).</summary>
     public bool IsFasterShutdownEnabled()
     {
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(DesktopKey);
-            return key?.GetValue("AutoEndTasks") is string s && s == "1";
+            return key?.GetValue("HungAppTimeout") is string s && s == HungAppTimeoutFast;
         }
         catch (Exception ex)
         {
@@ -678,41 +833,57 @@ public class SystemStabilityService
         }
     }
 
+    /// <summary>NOT applied any more. Kept so the AutoEndTasks=1 older versions wrote can be put back.</summary>
+    internal static readonly TweakValue AutoEndTasks =
+        new(Hive.CurrentUser, DesktopKey, "AutoEndTasks", "1", RegistryValueKind.String, WindowsDefault: "0");
+    internal static readonly TweakValue HungAppTimeout =
+        new(Hive.CurrentUser, DesktopKey, "HungAppTimeout", HungAppTimeoutFast, RegistryValueKind.String,
+            WindowsDefault: HungAppTimeoutDefault) { PreviousValues = new object[] { HungAppTimeoutOld } };
+
     public Task<TweakResult> EnableFasterShutdownAsync() => Task.Run(() =>
     {
-        try
-        {
-            using var key = Registry.CurrentUser.CreateSubKey(DesktopKey, writable: true);
-            if (key == null) return TweakResult.Fail("Could not open the Desktop key.");
-            key.SetValue("AutoEndTasks",   "1",                RegistryValueKind.String);
-            key.SetValue("HungAppTimeout", HungAppTimeoutFast, RegistryValueKind.String);
-            Log.Info("SystemStability", $"Faster shutdown enabled (AutoEndTasks=1, HungAppTimeout={HungAppTimeoutFast})");
-            return TweakResult.Ok("Faster shutdown enabled — frozen apps close automatically instead of blocking it.");
-        }
-        catch (Exception ex)
-        {
-            Log.Error("SystemStability", "EnableFasterShutdown failed", ex);
-            return TweakResult.FromException(ex);
-        }
+        UndoLegacyAutoEndTasks();
+        return ApplyTweak("Faster shutdown",
+            "Faster shutdown on. Windows treats a frozen app as hung after 4 seconds instead of 5. Apps with unsaved work still ask you first.",
+            HungAppTimeout);
     });
 
-    /// <summary>Restores the Windows defaults (AutoEndTasks = "0", HungAppTimeout = 5000 ms).</summary>
+    /// <summary>Puts back what was there before (Windows default 5000 ms when unknown).</summary>
     public Task<TweakResult> DisableFasterShutdownAsync() => Task.Run(() =>
+    {
+        UndoLegacyAutoEndTasks();
+        return RestoreTweak("Faster shutdown",
+            "Shutdown behavior is back to how it was.",
+            HungAppTimeout);
+    });
+
+    /// <summary>
+    /// Puts back the AutoEndTasks=1 that an older Systema wrote: its record, else the Windows
+    /// default "0". Only where Systema is known to have set it: a record exists (0.7.374 made
+    /// one), or this is the first run after upgrading from a version that kept none. On a fresh
+    /// install Systema never touched it, so someone's own AutoEndTasks=1 is left alone.
+    /// </summary>
+    private static void UndoLegacyAutoEndTasks()
     {
         try
         {
-            using var key = Registry.CurrentUser.CreateSubKey(DesktopKey, writable: true);
-            key?.SetValue("AutoEndTasks",   "0",                   RegistryValueKind.String);
-            key?.SetValue("HungAppTimeout", HungAppTimeoutDefault, RegistryValueKind.String);
-            Log.Info("SystemStability", "Faster shutdown disabled (AutoEndTasks=0, HungAppTimeout=5000 — Windows defaults)");
-            return TweakResult.Ok("Shutdown behavior restored to the Windows default.");
+            if (!HasRecord(AutoEndTasks) && !UpgradingWithoutRecords.Value) return;
+            var outcome = RestoreValue(AutoEndTasks);
+            if (outcome != RestoreOutcome.LeftAlone)
+                Log.Info("SystemStability", $"AutoEndTasks {Describe(outcome)}: apps with unsaved work get to ask again at shutdown");
         }
-        catch (Exception ex)
+        catch (Exception ex) { Log.Warn("SystemStability", $"Putting AutoEndTasks back failed: {ex.Message}"); }
+    }
+
+    private static bool HasRecord(TweakValue v)
+    {
+        try
         {
-            Log.Error("SystemStability", "DisableFasterShutdown failed", ex);
-            return TweakResult.FromException(ex);
+            using var store = Registry.CurrentUser.OpenSubKey(OriginalsKey);
+            return store?.GetValue(RecordName(v)) != null;
         }
-    });
+        catch { return false; }
+    }
 
     // ── Faster service shutdown (WaitToKillServiceTimeout) ────────────────────
     // On shutdown / restart Windows waits WaitToKillServiceTimeout (default 5000 ms) for
@@ -739,40 +910,44 @@ public class SystemStabilityService
         }
     }
 
+    internal static readonly TweakValue ServiceShutdownFast =
+        new(Hive.LocalMachine, ControlKey, "WaitToKillServiceTimeout", WaitToKillServiceFast,
+            RegistryValueKind.String, WindowsDefault: WaitToKillServiceDefault);
+
     public Task<TweakResult> EnableServiceShutdownFastAsync() => Task.Run(() =>
     {
-        try
+        // Software that needs time to shut down safely (a database, a virtual machine host, some
+        // backup tools) raises this above Windows' 5 s on purpose. Cutting it to 2 s would stop
+        // it mid-save, so a raised value is left alone.
+        var live = ReadLive(ServiceShutdownFast);
+        if (IsRaisedServiceWait(live))
         {
-            using var key = Registry.LocalMachine.OpenSubKey(ControlKey, writable: true);
-            if (key == null)
-                return TweakResult.Fail("Could not open the Control key. Run Systema as Administrator.");
-            key.SetValue("WaitToKillServiceTimeout", WaitToKillServiceFast, RegistryValueKind.String);
-            Log.Info("SystemStability", $"Faster service shutdown enabled (WaitToKillServiceTimeout={WaitToKillServiceFast})");
-            return TweakResult.Ok("Faster service shutdown enabled — services stop quickly on shutdown / restart.");
+            // Once per session: the 5-minute check finds it "not applied" every time, by design.
+            if (!_raisedServiceWaitLogged)
+            {
+                _raisedServiceWaitLogged = true;
+                Log.Info("SystemStability", $"Faster service shutdown: WaitToKillServiceTimeout is {live} ms, raised by installed software; left as it is");
+            }
+            return TweakResult.Ok("Left as it is: software on this PC needs more time to shut down its services safely.");
         }
-        catch (Exception ex)
-        {
-            Log.Error("SystemStability", "EnableServiceShutdownFast failed", ex);
-            return TweakResult.FromException(ex);
-        }
+        return ApplyTweak("Faster service shutdown",
+            "Faster service shutdown enabled — services stop quickly on shutdown / restart.",
+            ServiceShutdownFast);
     });
 
-    /// <summary>Restores the Windows default (WaitToKillServiceTimeout = 5000 ms).</summary>
+    private static volatile bool _raisedServiceWaitLogged;
+
+    /// <summary>True when the service-stop wait is above Windows' default 5000 ms: set on purpose by
+    /// installed software that needs the time.</summary>
+    internal static bool IsRaisedServiceWait(object? live) =>
+        int.TryParse(Convert.ToString(live, System.Globalization.CultureInfo.InvariantCulture), out int ms) &&
+        ms > int.Parse(WaitToKillServiceDefault, System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>Puts back the wait that was there before (Windows default 5000 ms when unknown).</summary>
     public Task<TweakResult> DisableServiceShutdownFastAsync() => Task.Run(() =>
-    {
-        try
-        {
-            using var key = Registry.LocalMachine.OpenSubKey(ControlKey, writable: true);
-            key?.SetValue("WaitToKillServiceTimeout", WaitToKillServiceDefault, RegistryValueKind.String);
-            Log.Info("SystemStability", $"Faster service shutdown disabled (WaitToKillServiceTimeout={WaitToKillServiceDefault} — Windows default)");
-            return TweakResult.Ok("Service-stop wait restored to the Windows default.");
-        }
-        catch (Exception ex)
-        {
-            Log.Error("SystemStability", "DisableServiceShutdownFast failed", ex);
-            return TweakResult.FromException(ex);
-        }
-    });
+        RestoreTweak("Faster service shutdown",
+            "Service-stop wait is back to how it was.",
+            ServiceShutdownFast));
 
     // ── Disable UWP / Store background apps (BackgroundAccessApplications) ──────
     // Stops packaged (Store/UWP) apps from running background tasks at all — Xbox, Phone Link,
@@ -793,38 +968,25 @@ public class SystemStabilityService
         catch (Exception ex) { Log.Warn("SystemStability", $"IsBackgroundAppsDisabled read failed: {ex.Message}"); return false; }
     }
 
+    internal static readonly TweakValue BackgroundAppsOff =
+        new(Hive.CurrentUser, BackgroundAppsKey, "GlobalUserDisabled", 1, RegistryValueKind.DWord,
+            WindowsDefault: 0);
+
     public Task<TweakResult> EnableBackgroundAppsOffAsync() => Task.Run(() =>
-    {
-        try
-        {
-            using var key = Registry.CurrentUser.CreateSubKey(BackgroundAppsKey, writable: true);
-            if (key == null) return TweakResult.Fail("Could not open the BackgroundAccessApplications key.");
-            key.SetValue("GlobalUserDisabled", 1, RegistryValueKind.DWord);
-            Log.Info("SystemStability", "UWP background apps disabled (GlobalUserDisabled=1)");
-            return TweakResult.Ok("Store/UWP apps no longer run in the background.");
-        }
-        catch (Exception ex) { Log.Error("SystemStability", "EnableBackgroundAppsOff failed", ex); return TweakResult.FromException(ex); }
-    });
+        ApplyTweak("Store background apps off",
+            "Store/UWP apps no longer run in the background.",
+            BackgroundAppsOff));
 
-    /// <summary>Restores the Windows default (GlobalUserDisabled = 0 — background apps allowed).</summary>
+    /// <summary>Puts back the setting that was there before (background apps allowed when unknown).</summary>
     public Task<TweakResult> DisableBackgroundAppsOffAsync() => Task.Run(() =>
-    {
-        try
-        {
-            using var key = Registry.CurrentUser.CreateSubKey(BackgroundAppsKey, writable: true);
-            key?.SetValue("GlobalUserDisabled", 0, RegistryValueKind.DWord);
-            Log.Info("SystemStability", "UWP background apps restored to Windows default (GlobalUserDisabled=0)");
-            return TweakResult.Ok("Store/UWP background apps restored to the Windows default.");
-        }
-        catch (Exception ex) { Log.Error("SystemStability", "DisableBackgroundAppsOff failed", ex); return TweakResult.FromException(ex); }
-    });
+        RestoreTweak("Store background apps off",
+            "Store/UWP background apps are back to how they were.",
+            BackgroundAppsOff));
 
-    // ── Input Hook Timeout (LowLevelHooksTimeout) ─────────────────────────────
-    // When a misbehaving app installs a low-level keyboard/mouse hook and stalls,
-    // Windows freezes input until LowLevelHooksTimeout elapses (default ~5000 ms).
-    // Trimming it to 1000 ms means input recovers in 1 s instead of 5. To ENFORCE it
-    // beyond just the current user, we also write it to the .DEFAULT hive (the profile
-    // the logon/SYSTEM context uses) — a safe, reversible second location. HKCU + HKU.
+    // ── Input Hook Timeout (LowLevelHooksTimeout), RETIRED 0.7.393 ────────────
+    // It claimed Windows waits ~5000 ms for a stalled low-level hook and trimmed that to 1000 ms,
+    // in HKCU and the .DEFAULT hive. Since Windows 10 1709, Windows itself caps it at 1000 ms, so
+    // it changed nothing (see RetireDeadTweaksAsync).
     private const int LowLevelHooksFast = 1000;
     private const string DefaultUserDesktopKey = @".DEFAULT\Control Panel\Desktop";
 
@@ -843,52 +1005,75 @@ public class SystemStabilityService
         }
     }
 
-    public Task<TweakResult> EnableInputHookTimeoutAsync() => Task.Run(() =>
-    {
-        try
-        {
-            using (var key = Registry.CurrentUser.CreateSubKey(DesktopKey, writable: true))
-                key?.SetValue("LowLevelHooksTimeout", LowLevelHooksFast, RegistryValueKind.DWord);
-            // Enforce in the .DEFAULT hive too (logon / SYSTEM context). Best-effort — a
-            // failure here must not fail the whole tweak.
-            try
-            {
-                using var def = Registry.Users.CreateSubKey(DefaultUserDesktopKey, writable: true);
-                def?.SetValue("LowLevelHooksTimeout", LowLevelHooksFast, RegistryValueKind.DWord);
-            }
-            catch (Exception ex) { Log.Warn("SystemStability", $"Input-hook .DEFAULT enforce skipped: {ex.Message}"); }
-            Log.Info("SystemStability", $"Input hook timeout trimmed (LowLevelHooksTimeout={LowLevelHooksFast}, +.DEFAULT)");
-            return TweakResult.Ok("Input recovers fast from a misbehaving app (low-level hook timeout = 1 s).");
-        }
-        catch (Exception ex)
-        {
-            Log.Error("SystemStability", "EnableInputHookTimeout failed", ex);
-            return TweakResult.FromException(ex);
-        }
-    });
+    internal static readonly TweakValue InputHookTimeout =
+        new(Hive.CurrentUser, DesktopKey, "LowLevelHooksTimeout", LowLevelHooksFast, RegistryValueKind.DWord,
+            WindowsDefault: null);
+    internal static readonly TweakValue InputHookTimeoutDefaultUser =
+        new(Hive.Users, DefaultUserDesktopKey, "LowLevelHooksTimeout", LowLevelHooksFast, RegistryValueKind.DWord,
+            WindowsDefault: null);
 
-    /// <summary>Restores the Windows default (removes LowLevelHooksTimeout from both hives).</summary>
+    // Retired in 0.7.393 (see RetireDeadTweaksAsync): there's no way to turn it on any more. The
+    // reading and the putting back stay, for the retirement and for uninstall.
+
+    /// <summary>Puts back what both hives had before (no value, the Windows default, when unknown).</summary>
     public Task<TweakResult> DisableInputHookTimeoutAsync() => Task.Run(() =>
     {
-        try
-        {
-            using (var key = Registry.CurrentUser.OpenSubKey(DesktopKey, writable: true))
-                key?.DeleteValue("LowLevelHooksTimeout", throwOnMissingValue: false);
-            try
-            {
-                using var def = Registry.Users.OpenSubKey(DefaultUserDesktopKey, writable: true);
-                def?.DeleteValue("LowLevelHooksTimeout", throwOnMissingValue: false);
-            }
-            catch (Exception ex) { Log.Warn("SystemStability", $"Input-hook .DEFAULT restore skipped: {ex.Message}"); }
-            Log.Info("SystemStability", "Input hook timeout restored to the Windows default (LowLevelHooksTimeout removed)");
-            return TweakResult.Ok("Input-hook timeout restored to the Windows default.");
-        }
-        catch (Exception ex)
-        {
-            Log.Error("SystemStability", "DisableInputHookTimeout failed", ex);
-            return TweakResult.FromException(ex);
-        }
+        var result = RestoreTweak("Input hook timeout",
+            "Input-hook timeout is back to how it was.",
+            InputHookTimeout);
+        try { RestoreValue(InputHookTimeoutDefaultUser); }
+        catch (Exception ex) { Log.Warn("SystemStability", $"Input-hook .DEFAULT restore skipped: {ex.Message}"); }
+        return result;
     });
+
+    // ── Retired tweaks (0.7.393) ───────────────────────────────────────────────
+    // "Instant app focus" (ForegroundLockTimeout 0) and "Input hook timeout" (LowLevelHooksTimeout
+    // 1000) were engine switches, on by default, that did nothing useful on Windows 11:
+    //   * LowLevelHooksTimeout: "Windows 10 version 1709 and later: The maximum timeout value the
+    //     system allows is 1000 milliseconds" (Microsoft, LowLevelKeyboardProc). Writing 1000 could
+    //     only match Windows' own limit, or lengthen a shorter default. Never shorten anything.
+    //   * ForegroundLockTimeout: an app you launch may always take the foreground ("The calling
+    //     process was started by the foreground process", Microsoft, SetForegroundWindow), so it
+    //     gave launches nothing, and 0 could only let any app take focus while you type. On the dev
+    //     PC the registry held 0 and Windows' live value was 2147483647: not in effect at all. The
+    //     user's own test (2026-06-19) found no difference.
+    // Retiring them puts back what each replaced, through the same records (PlanRestore): the
+    // original, Windows' default when an older version kept none, and nothing for a value someone
+    // changed since. The Disable paths stay for uninstall (RestoreEngineTweaksAsync).
+
+    /// <summary>Puts back what the two retired tweaks replaced. Never throws.</summary>
+    public async Task RetireDeadTweaksAsync()
+    {
+        try { await DisableInstantAppFocusAsync(); }
+        catch (Exception ex) { Log.Warn("SystemStability", $"Retiring Instant app focus failed: {ex.Message}"); }
+        try { await DisableInputHookTimeoutAsync(); }
+        catch (Exception ex) { Log.Warn("SystemStability", $"Retiring Input hook timeout failed: {ex.Message}"); }
+        Log.Info("SystemStability", "Retired tweaks put back: Instant app focus, Input hook timeout (they did nothing on Windows 11)");
+    }
+
+    // ── All engine tweaks at once ──────────────────────────────────────────────
+
+    /// <summary>
+    /// Turns every Systema Engine tweak off, putting back what each one replaced (see
+    /// <see cref="RestoreValue"/>). Uninstall runs this before HKCU\Software\Systema (and the
+    /// records with it) is deleted. Each tweak is independent: one failing doesn't stop the rest.
+    /// </summary>
+    public async Task RestoreEngineTweaksAsync()
+    {
+        var steps = new Func<Task<TweakResult>>[]
+        {
+            DisableForegroundBoostAsync,   DisableInstantAppFocusAsync,  DisableInstantStartupAppsAsync,
+            DisableMaxResponsivenessAsync, DisableNetworkThrottlingOffAsync, DisablePowerThrottlingOffAsync,
+            DisableFastAppCloseAsync,      DisableKeepKernelInRamAsync,  DisableFasterShutdownAsync,
+            DisableInputHookTimeoutAsync,  DisableServiceShutdownFastAsync, EnableFastStartupAsync,
+            DisableBackgroundAppsOffAsync,
+        };
+        foreach (var step in steps)
+        {
+            try { await step(); }
+            catch (Exception ex) { Log.Warn("SystemStability", $"Engine tweak restore step failed: {ex.Message}"); }
+        }
+    }
 
     // ── NTFS Last-Access Timestamps ───────────────────────────────────────────
     //
@@ -908,10 +1093,21 @@ public class SystemStabilityService
 
     /// <summary>
     /// Returns true when NTFS last-access timestamp updates are disabled.
-    /// Queries fsutil which is the authoritative source on modern Windows.
+    /// Reads the value fsutil itself reads (NtfsDisableLastAccessUpdate: 0x80000000 + the 0-3
+    /// above, or a bare 0/1 on old setups). The System tweaks page asks every second while it's
+    /// open, and Home's Auto Pilot check every 30 seconds; each answer used to start fsutil.exe.
+    /// fsutil is only asked when the value isn't there.
     /// </summary>
     public bool IsNtfsLastAccessDisabled()
     {
+        try
+        {
+            using var fs = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\FileSystem");
+            if (fs?.GetValue("NtfsDisableLastAccessUpdate") is int raw)
+                return LastAccessDisabled(unchecked((uint)raw));
+        }
+        catch { /* fsutil below */ }
+
         try
         {
             var psi = new ProcessStartInfo
@@ -939,6 +1135,9 @@ public class SystemStabilityService
             return false;
         }
     }
+
+    /// <summary>fsutil's DisableLastAccess number is the value's low bits (see above): odd = disabled.</summary>
+    internal static bool LastAccessDisabled(uint registryValue) => (registryValue & 1) == 1;
 
     /// <summary>
     /// Disables NTFS last-access timestamp updates via fsutil.
@@ -1038,8 +1237,7 @@ public class SystemStabilityService
     {
         try
         {
-            var (_, output) = RunPowercfg("/query SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE");
-            uint v = ParseDcSettingSeconds(output);
+            uint v = HibernateAfterSeconds(ac: false);
             // 0          = never (explicitly disabled)
             // 0x7FFFFFFF = Windows "never" sentinel (never been configured)
             return v > 0 && v < 0x7FFFFFFF;
@@ -1059,8 +1257,7 @@ public class SystemStabilityService
     {
         try
         {
-            var (_, output) = RunPowercfg("/query SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE");
-            uint seconds = ParseDcSettingSeconds(output);
+            uint seconds = HibernateAfterSeconds(ac: false);
             // Guard against 0 (disabled) and the Windows 0x7FFFFFFF sentinel (never set).
             if (seconds == 0 || seconds >= 0x7FFFFFFF) return 30;
             return Math.Max(1, (int)(seconds / 60));
@@ -1173,8 +1370,7 @@ public class SystemStabilityService
     {
         try
         {
-            var (_, output) = RunPowercfg("/query SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE");
-            uint v = ParseAcSettingSeconds(output);
+            uint v = HibernateAfterSeconds(ac: true);
             return v > 0 && v < 0x7FFFFFFF;
         }
         catch (Exception ex)
@@ -1192,8 +1388,7 @@ public class SystemStabilityService
     {
         try
         {
-            var (_, output) = RunPowercfg("/query SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE");
-            uint seconds = ParseAcSettingSeconds(output);
+            uint seconds = HibernateAfterSeconds(ac: true);
             // Guard against 0 (disabled) and the Windows 0x7FFFFFFF sentinel (never set).
             if (seconds == 0 || seconds >= 0x7FFFFFFF) return 30;
             return Math.Max(1, (int)(seconds / 60));
@@ -1303,6 +1498,45 @@ public class SystemStabilityService
     /// Parses the "Current AC Power Setting Index: 0x..." line from powercfg /query output.
     /// Returns 0 on parse failure.
     /// </summary>
+    // ── Reading "Hibernate after" without starting powercfg ──────────────────
+    // Sleep → Hibernate is "Hibernate after" (SUB_SLEEP / HIBERNATEIDLE) on the active plan. The
+    // System tweaks page asks every second while it's open (AC and DC, on and minutes: up to four
+    // answers), and each answer used to start powercfg.exe. Windows' power API reads the same value
+    // (the "Current AC/DC Power Setting Index" powercfg prints) in-process.
+    private static readonly Guid SubSleepGuid      = new("238c9fa8-0aad-41ed-83f4-97be242c8f20");
+    private static readonly Guid HibernateIdleGuid = new("9d7815a6-7ee4-497e-8888-515a05f02364");
+
+    [System.Runtime.InteropServices.DllImport("powrprof.dll")]
+    private static extern uint PowerReadACValueIndex(IntPtr rootPowerKey, ref Guid schemeGuid, ref Guid subGroupGuid, ref Guid settingGuid, out uint value);
+
+    [System.Runtime.InteropServices.DllImport("powrprof.dll")]
+    private static extern uint PowerReadDCValueIndex(IntPtr rootPowerKey, ref Guid schemeGuid, ref Guid subGroupGuid, ref Guid settingGuid, out uint value);
+
+    /// <summary>"Hibernate after" on the active plan in seconds: the power API, or powercfg if that fails.</summary>
+    private static uint HibernateAfterSeconds(bool ac)
+    {
+        if (ReadHibernateAfterSeconds(ac) is uint seconds) return seconds;
+        var (_, output) = RunPowercfg("/query SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE");
+        return ac ? ParseAcSettingSeconds(output) : ParseDcSettingSeconds(output);
+    }
+
+    /// <summary>"Hibernate after" through Windows' power API, or null when it can't be read.</summary>
+    private static uint? ReadHibernateAfterSeconds(bool ac)
+    {
+        try
+        {
+            if (!Guid.TryParse(PowerPlanService.ActiveSchemeGuid(), out var scheme)) return null;
+            var sub     = SubSleepGuid;
+            var setting = HibernateIdleGuid;
+            uint value;
+            uint rc = ac
+                ? PowerReadACValueIndex(IntPtr.Zero, ref scheme, ref sub, ref setting, out value)
+                : PowerReadDCValueIndex(IntPtr.Zero, ref scheme, ref sub, ref setting, out value);
+            return rc == 0 ? value : (uint?)null;
+        }
+        catch { return null; }   // powercfg answers instead
+    }
+
     private static uint ParseAcSettingSeconds(string output)
     {
         const string marker = "Current AC Power Setting Index:";

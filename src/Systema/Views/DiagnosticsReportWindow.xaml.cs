@@ -1,15 +1,17 @@
 // ════════════════════════════════════════════════════════════════════════════
-// DiagnosticsReportWindow.xaml.cs  ·  Live colour-coded activity log viewer
+// DiagnosticsReportWindow.xaml.cs  ·  The activity log, in a standard Windows window
+// ════════════════════════════════════════════════════════════════════════════
+//
+// Windows' own title bar, kept light or dark with the theme (ThemeManager.FollowTheme), and the
+// app's palette, like the other dialogs. Each level shows an icon plus its name, coloured from
+// the theme. "Show" picks the levels listed; the search box narrows them further.
 // ════════════════════════════════════════════════════════════════════════════
 
+using System.Collections.ObjectModel;
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Input;
-using System.Windows.Interop;
-using System.Windows.Media;
 using System.Windows.Threading;
 using Button = System.Windows.Controls.Button;
 using Systema.Services;
@@ -18,56 +20,27 @@ namespace Systema.Views;
 
 public partial class DiagnosticsReportWindow : Window
 {
-    // ── DWM rounded corners (Windows 11) ─────────────────────────────────────
-    // AllowsTransparency was removed to stop layered-window mode from disabling
-    // MPO / Independent Flip and breaking driver-level VSync on NVIDIA. On Win11
-    // we restore the rounded-corner look via DWMWA_WINDOW_CORNER_PREFERENCE, which
-    // is a system-drawn cosmetic hint — it does NOT change the window's HWND
-    // style, never triggers layered-window composition, and is a no-op on Win10.
-    private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
-    private enum DWM_WINDOW_CORNER_PREFERENCE
-    {
-        DWMWCP_DEFAULT    = 0,
-        DWMWCP_DONOTROUND = 1,
-        DWMWCP_ROUND      = 2,
-        DWMWCP_ROUNDSMALL = 3,
-    }
-
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+    private const string CopiedText = "Copied";
 
     private readonly DispatcherTimer _refreshTimer;
-    private LogLevel?  _currentFilter; // null = ALL
+    private LogLevel?  _currentFilter; // null = everything
     private string     _searchText    = string.Empty;
 
-    // Active / inactive pill colours
-    private static readonly SolidColorBrush BrushActive   = new(Color.FromRgb(0x00, 0x77, 0xAA));
-    private static readonly SolidColorBrush BrushInactive = new(Color.FromRgb(0x1A, 0x22, 0x35));
-    private static readonly SolidColorBrush BrushFgActive = new(Color.FromRgb(0xFF, 0xFF, 0xFF));
-    private static readonly SolidColorBrush BrushFgMuted  = new(Color.FromRgb(0x6B, 0x7A, 0x99));
+    // The rows shown, kept between refreshes (ShowEntries), and the "Show" and search they're for.
+    private readonly ObservableCollection<LogEntry> _rows = new();
+    private (LogLevel? Show, string? Search) _rowsFor;
 
     public DiagnosticsReportWindow()
     {
         InitializeComponent();
+        Systema.Core.ThemeManager.FollowTheme(this);   // title bar light or dark with Windows
+        LogListBox.ItemsSource = _rows;
 
         _refreshTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         _refreshTimer.Tick += (_, _) => RefreshLog();
 
         Loaded += OnLoaded;
         Closed += OnClosed;
-    }
-
-    protected override void OnSourceInitialized(EventArgs e)
-    {
-        base.OnSourceInitialized(e);
-        // Best-effort rounded corners on Win11. Silently ignored on Win10 / older DWM.
-        try
-        {
-            var hwnd = new WindowInteropHelper(this).Handle;
-            int pref = (int)DWM_WINDOW_CORNER_PREFERENCE.DWMWCP_ROUND;
-            DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, sizeof(int));
-        }
-        catch { /* not supported on this Windows build — leave square */ }
     }
 
     /// <summary>Opens the activity log as a dialog.</summary>
@@ -82,7 +55,7 @@ public partial class DiagnosticsReportWindow : Window
         {
             MessageBox.Show(
                 $"Could not open the activity log.\n\n{ex.Message}",
-                "Activity Log — Systema",
+                "Systema",
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
         }
@@ -92,7 +65,6 @@ public partial class DiagnosticsReportWindow : Window
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
-        HighlightActiveFilter();
         RefreshLog();
         _refreshTimer.Start();
     }
@@ -108,52 +80,133 @@ public partial class DiagnosticsReportWindow : Window
     {
         try
         {
-            var all = LoggerService.Instance.RecentEntries;
-
-            // Filter by level
-            IEnumerable<LogEntry> filtered = _currentFilter.HasValue
-                ? all.Where(e => e.Level == _currentFilter.Value)
-                : all;
-
-            // Filter by search text
-            if (!string.IsNullOrWhiteSpace(_searchText))
-            {
-                var txt = _searchText;
-                filtered = filtered.Where(e =>
-                    e.Message.Contains(txt, StringComparison.OrdinalIgnoreCase) ||
-                    e.Source.Contains(txt,  StringComparison.OrdinalIgnoreCase) ||
-                    e.Level.ToString().Contains(txt, StringComparison.OrdinalIgnoreCase));
-            }
-
-            var list = filtered.ToList();
-
-            LogListBox.ItemsSource = list;
-
-            // Entry count
-            CountText.Text = list.Count == 1 ? "1 entry" : $"{list.Count} entries";
-
-            // Error count badge
-            int errorCount = all.Count(e => e.Level >= LogLevel.Error);
-            ErrorCountText.Text = errorCount > 0
-                ? $"{errorCount} error{(errorCount == 1 ? "" : "s")}"
-                : string.Empty;
-
-            // Auto-scroll to the newest (bottom) entry
-            if (list.Count > 0)
-            {
-                LogListBox.ScrollIntoView(list[^1]);
-            }
+            ShowEntries(LoggerService.Instance.RecentEntries);
         }
         catch { /* never crash the UI refresh */ }
     }
 
-    // ── Toolbar event handlers ────────────────────────────────────────────────
-
-    private void Filter_Click(object sender, RoutedEventArgs e)
+    /// <summary>
+    /// Lists these entries for the current "Show" choice and search. The rows are kept, not
+    /// replaced: a refresh adds only the new entries and drops the ones the log no longer keeps, so
+    /// a selected row stays selected and scrolling up to read stays put. It follows the newest
+    /// entries only while you're already at the bottom. (Every refresh used to rebuild the list and
+    /// jump to the bottom, so nothing above it could be read for more than 2 seconds.)
+    /// </summary>
+    internal void ShowEntries(IReadOnlyCollection<LogEntry> all)
     {
-        if (sender is not Button btn) return;
+        var list = Shown(all, _currentFilter, _searchText);
+        var scroller = ListScroller();
+        bool follow = scroller == null || scroller.VerticalOffset >= scroller.ScrollableHeight - 0.5;
 
-        _currentFilter = (btn.Tag as string) switch
+        int? dropped = _rowsFor == (_currentFilter, _searchText) ? UpdateRows(_rows, list) : null;
+        if (dropped == null)
+        {
+            // A different "Show" or search, or the log moved past everything shown: start over.
+            _rows.Clear();
+            foreach (var entry in list) _rows.Add(entry);
+            _rowsFor = (_currentFilter, _searchText);
+            follow = true;
+        }
+        else if (dropped > 0 && !follow && scroller != null)
+        {
+            // Rows left the top: keep what you're reading where it was.
+            scroller.ScrollToVerticalOffset(Math.Max(0, scroller.VerticalOffset - dropped.Value));
+        }
+
+        CountText.Text      = _rows.Count == 1 ? "1 entry" : $"{_rows.Count} entries";
+        ErrorCountText.Text = Problems(all);
+
+        if (follow && _rows.Count > 0)
+            LogListBox.ScrollIntoView(_rows[^1]);
+    }
+
+    /// <summary>
+    /// Brings the shown rows up to date with the latest entries (same "Show" and search) without
+    /// replacing the ones still there: drops what left the front of the log, adds what's new. The
+    /// log keeps the same entry objects, so they're matched by reference. Returns how many rows
+    /// were dropped, or null when the two can't be lined up and the list has to start over.
+    /// </summary>
+    internal static int? UpdateRows(IList<LogEntry> rows, IReadOnlyList<LogEntry> latest)
+    {
+        if (rows.Count == 0) return null;
+
+        // The newest row shown, found in the latest entries (newest first: it's near the end).
+        int last = -1;
+        for (int i = latest.Count - 1; i >= 0; i--)
+            if (ReferenceEquals(latest[i], rows[^1])) { last = i; break; }
+        if (last < 0) return null;
+
+        // Everything up to it must be the same rows, minus the ones gone from the front.
+        int drop = rows.Count - (last + 1);
+        if (drop < 0) return null;
+        for (int i = 0; i <= last; i++)
+            if (!ReferenceEquals(rows[drop + i], latest[i])) return null;
+
+        for (int i = 0; i < drop; i++) rows.RemoveAt(0);
+        for (int i = last + 1; i < latest.Count; i++) rows.Add(latest[i]);
+        return drop;
+    }
+
+    /// <summary>The list's own scroll viewer (the first one inside it), once it has one.</summary>
+    private ScrollViewer? ListScroller()
+    {
+        var queue = new Queue<DependencyObject>();
+        queue.Enqueue(LogListBox);
+        while (queue.Count > 0)
+        {
+            var node = queue.Dequeue();
+            if (node is ScrollViewer sv) return sv;
+            int n = System.Windows.Media.VisualTreeHelper.GetChildrenCount(node);
+            for (int i = 0; i < n; i++) queue.Enqueue(System.Windows.Media.VisualTreeHelper.GetChild(node, i));
+        }
+        return null;
+    }
+
+    /// <summary>The entries a "Show" choice (null = everything) and search text leave in the list.</summary>
+    internal static List<LogEntry> Shown(IReadOnlyCollection<LogEntry> all, LogLevel? show, string search)
+    {
+        // Filter by level. Errors include fatal errors (crashes), which it used to leave out.
+        IEnumerable<LogEntry> filtered = show switch
+        {
+            LogLevel.Error => all.Where(e => e.Level >= LogLevel.Error),
+            { } level      => all.Where(e => e.Level == level),
+            null           => all,
+        };
+
+        // Filter by search text
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            filtered = filtered.Where(e =>
+                e.Message.Contains(search, StringComparison.OrdinalIgnoreCase) ||
+                e.Source.Contains(search,  StringComparison.OrdinalIgnoreCase) ||
+                e.Level.ToString().Contains(search, StringComparison.OrdinalIgnoreCase));
+        }
+
+        return filtered.ToList();
+    }
+
+    /// <summary>
+    /// Problems at a glance, over everything kept whatever "Show" is on: "2 errors, 5 warnings",
+    /// or nothing. Most problems are logged as warnings, and the badge used to count only errors.
+    /// </summary>
+    internal static string Problems(IReadOnlyCollection<LogEntry> all)
+    {
+        int errorCount = all.Count(e => e.Level >= LogLevel.Error);
+        int warnCount  = all.Count(e => e.Level == LogLevel.Warning);
+        var problems   = new List<string>();
+        if (errorCount > 0) problems.Add($"{errorCount} error{(errorCount == 1 ? "" : "s")}");
+        if (warnCount  > 0) problems.Add($"{warnCount} warning{(warnCount == 1 ? "" : "s")}");
+        return string.Join(", ", problems);
+    }
+
+    // ── Show and search ───────────────────────────────────────────────────────
+
+    // "Show" picks the levels listed. The XAML selects "Everything" while the window is still
+    // being built, so the list is only refreshed once it has loaded (OnLoaded fills it).
+    private void Filter_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        var picked = (sender as System.Windows.Controls.ComboBox)?.SelectedItem as System.Windows.Controls.ComboBoxItem;
+        _currentFilter = (picked?.Tag as string) switch
         {
             "Info"    => (LogLevel?)LogLevel.Info,
             "Warning" => (LogLevel?)LogLevel.Warning,
@@ -161,14 +214,14 @@ public partial class DiagnosticsReportWindow : Window
             _         => null
         };
 
-        HighlightActiveFilter();
-        RefreshLog();
+        if (IsLoaded) RefreshLog();
     }
 
     private void Search_Changed(object sender, TextChangedEventArgs e)
     {
         _searchText = SearchBox.Text;
-        RefreshLog();
+        SearchHint.Visibility = _searchText.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (IsLoaded) RefreshLog();
     }
 
     private void OpenLogFile_Click(object sender, RoutedEventArgs e)
@@ -180,12 +233,12 @@ public partial class DiagnosticsReportWindow : Window
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"Could not open log file:\n{ex.Message}", "Systema",
+            MessageBox.Show($"Could not open the log file.\n\n{ex.Message}", "Systema",
                 MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
-    // ── Footer event handlers ─────────────────────────────────────────────────
+    // ── Buttons ───────────────────────────────────────────────────────────────
 
     private void CopyReport_Click(object sender, RoutedEventArgs e)
     {
@@ -209,23 +262,7 @@ public partial class DiagnosticsReportWindow : Window
             }
 
             System.Windows.Clipboard.SetText(sb.ToString());
-
-            // Flash button
-            if (sender is Button btn)
-            {
-                var origContent = btn.Content;
-                btn.Content    = "✓  Copied!";
-                btn.Background = new SolidColorBrush(Color.FromRgb(0x22, 0x8B, 0x22));
-
-                var flash = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
-                flash.Tick += (_, _) =>
-                {
-                    btn.Content    = origContent;
-                    btn.Background = new SolidColorBrush(Color.FromRgb(0x00, 0x77, 0xAA));
-                    flash.Stop();
-                };
-                flash.Start();
-            }
+            if (sender is Button btn) ShowCopied(btn);
         }
         catch { /* clipboard can fail silently */ }
     }
@@ -234,28 +271,30 @@ public partial class DiagnosticsReportWindow : Window
     {
         try
         {
-            var report = LoggerService.Instance.GetDiagnosticsReport(errorCount: 10, logLines: 200);
+            // How much it holds is Core/LogRules.cs: the last 800 lines, 25 errors and 50 warnings.
+            var report = LoggerService.Instance.GetDiagnosticsReport();
             System.Windows.Clipboard.SetText(report);
-
-            // Flash button
-            if (sender is Button btn)
-            {
-                var origContent = btn.Content;
-                var origBg      = btn.Background;
-                btn.Content    = "✓  Copied!";
-                btn.Background = new SolidColorBrush(Color.FromRgb(0x22, 0x8B, 0x22));
-
-                var flash = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
-                flash.Tick += (_, _) =>
-                {
-                    btn.Content    = origContent;
-                    btn.Background = origBg;
-                    flash.Stop();
-                };
-                flash.Start();
-            }
+            if (sender is Button btn) ShowCopied(btn);
         }
         catch { /* clipboard can fail silently */ }
+    }
+
+    // The button says "Copied" for 2 seconds, in its own colours: a plain word, the way Windows
+    // confirms a copy. A second click while it says so changes nothing, so it always comes back.
+    private static void ShowCopied(Button btn)
+    {
+        if (Equals(btn.Content, CopiedText)) return;
+
+        var original = btn.Content;
+        btn.Content = CopiedText;
+
+        var flash = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        flash.Tick += (_, _) =>
+        {
+            btn.Content = original;
+            flash.Stop();
+        };
+        flash.Start();
     }
 
     private void Discord_Click(object sender, RoutedEventArgs e)
@@ -270,38 +309,8 @@ public partial class DiagnosticsReportWindow : Window
         catch { }
     }
 
-    // ── Window chrome ─────────────────────────────────────────────────────────
-
-    private void TitleBar_MouseDown(object sender, MouseButtonEventArgs e)
-    {
-        if (e.ButtonState == MouseButtonState.Pressed)
-            DragMove();
-    }
-
     private void Close_Click(object sender, RoutedEventArgs e)
     {
         Close();
-    }
-
-    // ── Helpers ───────────────────────────────────────────────────────────────
-
-    private void HighlightActiveFilter()
-    {
-        // Reset all pills
-        foreach (var btn in new[] { BtnAll, BtnInfo, BtnWarn, BtnError })
-        {
-            btn.Background = BrushInactive;
-            if (btn.Content is string) { /* foreground set via DataTemplate trigger — skip */ }
-        }
-
-        // Highlight the active one
-        Button active = _currentFilter switch
-        {
-            LogLevel.Info    => BtnInfo,
-            LogLevel.Warning => BtnWarn,
-            LogLevel.Error   => BtnError,
-            _                => BtnAll
-        };
-        active.Background = BrushActive;
     }
 }

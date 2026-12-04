@@ -96,12 +96,12 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
             {
                 var exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName ?? string.Empty;
                 _watchdog.Enable(exePath);
-                KeepRunningStatus = "Watchdog task active — Systema will restart if closed.";
+                KeepRunningStatus = "Watchdog on: if Systema stops unexpectedly, it starts again within 5 minutes.";
             }
             else
             {
                 _watchdog.Disable();
-                KeepRunningStatus = "Watchdog removed — Systema can be closed normally.";
+                KeepRunningStatus = "Watchdog removed.";
             }
             // Persist only after the operation succeeds
             _settings.KeepSystemaRunning = value;
@@ -251,45 +251,68 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
 
     // ── Diagnostic Report ─────────────────────────────────────────────────────
 
-    [RelayCommand]
+    /// <summary>Greyed out while "Keep a log" is off: there's no log to report.</summary>
+    [RelayCommand(CanExecute = nameof(LoggingEnabled))]
     private void OpenDiagnostics()
     {
         _log.Info("Settings", "User opened Diagnostic Report window");
         DiagnosticsReportWindow.Show();
     }
 
+    // ── Keep a log (Core/LogRules.cs) ─────────────────────────────────────────
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsLogOff))]
+    [NotifyCanExecuteChangedFor(nameof(OpenDiagnosticsCommand))]
+    private bool _loggingEnabled;
+
+    /// <summary>Shows the note under "Diagnostic report" saying why its button is greyed out.</summary>
+    public bool IsLogOff => !LoggingEnabled;
+
+    partial void OnLoggingEnabledChanged(bool value)
+    {
+        _settings.LoggingEnabled = value;
+        LoggerService.Instance.Enabled = value;   // logs the change itself, on the way out or back in
+    }
+
     // ── Reset All Settings ───────────────────────────────────────────────────
     //
-    // Comprehensive reset that unwinds EVERYTHING Systema has written:
+    // Resets Systema itself to factory defaults:
     //
     //   SYSTEMA STATE
-    //     • HKCU\Software\Systema (all user preferences + TaskSleep sub-key)
+    //     • HKCU\Software\Systema preferences + TaskSleep sub-key, EXCEPT the undo data
+    //       (SettingsService.UndoDataSubkeys / UndoDataValues). Those are the only record of
+    //       what Windows had before Systema changed it; deleting them made every change
+    //       permanent, so neither Systema's switches nor uninstall could put things back.
     //     • %APPDATA%\Systema\tasksleep_rules.json
-    //     • %LOCALAPPDATA%\Systema\boost_state.json (crash recovery)
+    //     • %LOCALAPPDATA%\Systema\boost_state.json (only once no boost is left running)
     //     • %LOCALAPPDATA%\Systema\crash_*.txt
     //     • %LOCALAPPDATA%\Systema\Logs\*.log (best effort — current session file stays locked)
     //     • "Systema" scheduled task (StartWithWindows)
     //     • "Systema Watchdog" scheduled task (KeepSystemaRunning)
     //
-    //   WINDOWS TWEAKS (reverted to defaults)
-    //     • Any active Game Boost is cleanly deactivated first, which restores:
-    //         services stopped, Nagle, NIC power, DNS, power plan, Game Bar, MMCSS
-    //         Games subkey, Wi-Fi/Bluetooth radios, sleep prevention
+    //   WINDOWS
+    //     • Any Game Boost, manual or started by a game, is ended first, which restores:
+    //         Nagle, NIC power, power plan, Game Bar, MMCSS Games subkey, Wi-Fi/Bluetooth
+    //         radios, charging, sleep prevention
     //     • VSync-critical MMCSS SystemResponsiveness — forced back to 20 if it was 0
+    //     • Other Windows settings Systema changed stay as they are, still undoable.
     //
-    //   Reset order matters: deactivate boost BEFORE deleting state files, so the
+    //   Reset order matters: end the boost BEFORE deleting state files, so the
     //   in-memory snapshot of pre-boost values is still available for restore.
 
     [RelayCommand]
     private async Task ResetAllSettingsAsync()
     {
         const string dialogMsg =
-            "This will FULLY reset Systema:\n\n" +
-            "• All user preferences and Task Sleep rules\n" +
-            "• Startup task and Watchdog task\n" +
+            "This resets Systema to how it was when you first installed it:\n\n" +
+            "• All preferences and Task Sleep rules\n" +
+            "• The startup task and the Watchdog task\n" +
             "• Activity logs and crash reports\n" +
-            "• Any active Game Boost (services & tweaks reverted)\n" +
-            "• VSync-critical registry values restored to defaults\n\n" +
+            "• Any Game Boost that's running is ended and its changes put back\n" +
+            "• VSync-critical registry values go back to their defaults\n\n" +
+            "Windows settings Systema changed for you stay as they are, and Systema keeps its record " +
+            "of what they were before, so you can still turn each one off, or uninstall, and get them back.\n\n" +
             "The app will restart when done.\n\nContinue?";
 
         var result = MessageBox.Show(dialogMsg, "Reset All Settings",
@@ -299,13 +322,17 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
         var steps = new List<string>();
         _log.Info("Settings", "Reset All Settings — starting full cleanup");
 
-        // ── 1) Deactivate active Game Boost (uses in-memory snapshot to restore Windows tweaks) ──
+        // ── 1) End any Game Boost, manual OR game-started (the in-memory snapshot restores it all).
+        //       DisableManualBoostAsync only ended a manual one, and the crash-recovery file was
+        //       deleted next even with a boost still running. The exit path ends either kind and
+        //       refuses new boosts (the app restarts anyway). Off the UI thread: it can wait.
+        bool boostEnded = false;
         try
         {
-            await _gameBooster.DisableManualBoostAsync();
-            steps.Add("Game Boost deactivated");
+            boostEnded = await Task.Run(() => _gameBooster.EndBoostForExit("Reset all settings", TimeSpan.FromSeconds(15)));
+            steps.Add(boostEnded ? "Game Boost ended" : "Game Boost still ending (kept its recovery file)");
         }
-        catch (Exception ex) { _log.Warn("Settings", $"Reset: boost deactivate failed — {ex.Message}"); }
+        catch (Exception ex) { _log.Warn("Settings", $"Reset: ending the boost failed — {ex.Message}"); }
 
         // ── 2) Force VSync-critical registry repair (idempotent; also runs on next startup) ──
         try
@@ -327,16 +354,15 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
         catch (Exception ex) { _log.Warn("Settings", $"Reset: startup task delete failed — {ex.Message}"); }
 
         // ── 4) Delete AppData files (best effort — active log file stays locked) ──
-        TryDeleteAppDataState(steps);
+        TryDeleteAppDataState(steps, keepBoostState: !boostEnded);
 
-        // ── 5) Delete HKCU\Software\Systema (all user preferences + TaskSleep sub-key) ──
+        // ── 5) Preferences back to defaults; the undo data stays (see SettingsService.UndoDataSubkeys) ──
         try
         {
-            Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(
-                @"Software\Systema", throwOnMissingSubKey: false);
-            steps.Add("Registry cleared");
+            int removed = SettingsService.ResetPreferencesKeepingUndoData();
+            steps.Add($"Preferences cleared ({removed} entries; undo records kept)");
         }
-        catch (Exception ex) { _log.Warn("Settings", $"Reset: registry delete failed — {ex.Message}"); }
+        catch (Exception ex) { _log.Warn("Settings", $"Reset: registry reset failed — {ex.Message}"); }
 
         _log.Info("Settings", $"Reset complete — {steps.Count} step(s): {string.Join(", ", steps)}");
 
@@ -363,7 +389,7 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
     /// Best-effort deletion of Systema state files under %APPDATA% and %LOCALAPPDATA%.
     /// The currently-open session log will remain locked; restart rotates it.
     /// </summary>
-    private static void TryDeleteAppDataState(List<string> steps)
+    private static void TryDeleteAppDataState(List<string> steps, bool keepBoostState)
     {
         // %APPDATA%\Systema\tasksleep_rules.json
         try
@@ -387,8 +413,9 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
                 "Systema");
             if (!Directory.Exists(localDir)) return;
 
+            // Kept while a boost is still ending: it's what puts that boost's changes back next start.
             var boostFile = Path.Combine(localDir, "boost_state.json");
-            if (File.Exists(boostFile))
+            if (!keepBoostState && File.Exists(boostFile))
                 try { File.Delete(boostFile); steps.Add("Crash-recovery state cleared"); }
                 catch (Exception ex) { _log.Warn("Settings", $"Reset: boost_state.json — {ex.Message}"); }
 
@@ -431,6 +458,7 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
         _startWithWindows         = _settings.StartWithWindows;
         _autoUpdateEnabled        = _settings.AutoUpdateEnabled;
         _keepSystemaRunning       = _watchdog.IsEnabled; // read live from Task Scheduler
+        _loggingEnabled           = _settings.LoggingEnabled;
 
         // Subscribe to UpdateService events — must dispatch to UI thread since
         // the auto-update loop runs on a background thread.

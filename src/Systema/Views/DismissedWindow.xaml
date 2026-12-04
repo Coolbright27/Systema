@@ -3,7 +3,7 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:vm="clr-namespace:Systema.ViewModels"
-        Title="Dismissed recommendations — Systema"
+        Title="Dismissed recommendations - Systema"
         Height="560" Width="560"
         MinHeight="360" MinWidth="460"
         WindowStartupLocation="CenterOwner"

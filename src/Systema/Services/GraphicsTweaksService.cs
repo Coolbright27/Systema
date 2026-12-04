@@ -470,6 +470,18 @@ public class GraphicsTweaksService
         catch (Exception ex) { Log.Warn("GraphicsTweaks", $"IsGraphicsSchedulingBoosted read failed: {ex.Message}"); return false; }
     }
 
+    /// <summary>True when Systema recorded the graphics MMCSS tasks' original values (it boosted
+    /// them at some point and hasn't put them back yet).</summary>
+    public bool HasSavedGraphicsScheduling()
+    {
+        try
+        {
+            using var k = Registry.CurrentUser.OpenSubKey(GfxSchedDefaultsKey);
+            return k != null && k.ValueCount > 0;
+        }
+        catch { return false; }
+    }
+
     public TweakResult SetGraphicsSchedulingBoosted(bool boost)
     {
         try

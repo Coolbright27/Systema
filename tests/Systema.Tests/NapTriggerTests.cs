@@ -38,7 +38,7 @@ public class NapTriggerTests
         Assert.Equal(new[]
         {
             "Systema itself", "Busy app kept awake", "Mid brief wake", "Already napped",
-            "Skip rules", "Just woken (5 s cooldown)",
+            "Skip rules", "Just woken (5 s cooldown)", "Naps with its app",
         }, NamesIn("private NapGate[] NapGates =>", "};"));
     }
 

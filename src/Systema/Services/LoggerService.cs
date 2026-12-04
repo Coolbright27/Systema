@@ -6,14 +6,21 @@
 // %LOCALAPPDATA%\Systema\logs\. Access via LoggerService.Instance (singleton).
 // Uses a ConcurrentQueue and a background thread so callers are never blocked.
 //
+// "Keep a log" (Settings, on by default) can turn the log off. What's kept and written
+// for each line is decided by Core/LogRules.cs; Home's Today list keeps hearing every
+// line either way.
+//
 // RELATED FILES
 //   (consumed by almost every service and ViewModel in the project)
+//   Core/LogRules.cs   — what's kept and written, and how much a report holds
 // ════════════════════════════════════════════════════════════════════════════
 
 using System.Collections.Concurrent;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32;
+using Systema.Core;
 
 namespace Systema.Services;
 
@@ -47,6 +54,49 @@ public class LoggerService
     private readonly string _changePath;
     private readonly object _fileLock = new();
     private static LoggerService? _instance;
+
+    // ── "Keep a log" (Core/LogRules.cs) ─────────────────────────────────────────
+    // Read straight from the registry before the first line is logged, so a log that's
+    // turned off stays off from the very start. SettingsService.LoggingEnabled writes it.
+    internal const string SettingsKey     = @"Software\Systema";
+    internal const string LogSettingName  = "LoggingEnabled";
+    private volatile LogDecision _decision = LogRules.Decide(new LogFacts(ReadLogSetting()));
+
+    /// <summary>"Keep a log", as saved: on unless it was turned off (DWORD 0).</summary>
+    private static bool ReadLogSetting()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(SettingsKey);
+            return !(key?.GetValue(LogSettingName) is int v && v == 0);
+        }
+        catch { return true; }
+    }
+
+    /// <summary>
+    /// "Keep a log". Turning it off writes one last line saying so, then nothing more is kept or
+    /// written and the activity log is cleared; turning it back on says so in the new log.
+    /// </summary>
+    public bool Enabled
+    {
+        get => _decision.Keep;
+        set
+        {
+            var next = LogRules.Decide(new LogFacts(value));
+            if (next.Keep == _decision.Keep) return;
+            if (!next.Keep)
+            {
+                Log(LogLevel.Info, "Logger", "The log was turned off in Settings. Nothing more is written until it's turned back on.");
+                _decision = next;
+                while (_ring.TryDequeue(out _)) { }
+            }
+            else
+            {
+                _decision = next;
+                Log(LogLevel.Info, "Logger", "The log was turned back on in Settings.");
+            }
+        }
+    }
 
     // ── Disk writing: ONE dedicated thread, never the caller's ──────────────────
     // Previously every Log() call did `Task.Run(() => { lock (_fileLock)
@@ -207,6 +257,7 @@ public class LoggerService
     {
         try
         {
+            if (!_decision.Write) return;   // "Keep a log" is off (Core/LogRules.cs)
             var line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {action}: {detail}";
             // Append-only enqueue. The old version re-read and rewrote the WHOLE file
             // per call under the shared lock; trimming now happens once at startup.
@@ -218,20 +269,25 @@ public class LoggerService
     public void Log(LogLevel level, string source, string message, Exception? ex = null)
     {
         var entry = new LogEntry(DateTime.Now, level, source, message, ex?.ToString());
+        var decision = _decision;   // Core/LogRules.cs: "Keep a log" on or off
 
         // Ring buffer — enqueue first, then drain excess in a single atomic TryDequeue
         // per iteration. ConcurrentQueue is thread-safe for individual operations but
         // Count+TryDequeue is not atomic, so we over-drain slightly rather than under-drain.
-        _ring.Enqueue(entry);
-        while (_ring.Count > RingBufferCapacity)
+        if (decision.Keep)
         {
-            if (!_ring.TryDequeue(out _)) break; // nothing left to remove
+            _ring.Enqueue(entry);
+            while (_ring.Count > RingBufferCapacity)
+            {
+                if (!_ring.TryDequeue(out _)) break; // nothing left to remove
+            }
         }
 
         // Hand the line to the writer thread. TryAdd never blocks: if the queue is
         // somehow saturated the line is dropped rather than stalling the caller —
         // losing a log line is always better than freezing the app that emits it.
-        _writeQueue.TryAdd(new PendingWrite(entry.ToString(), isChangeLog: false));
+        if (decision.Write)
+            _writeQueue.TryAdd(new PendingWrite(entry.ToString(), isChangeLog: false));
 
         // Live listeners (the Home activity feed). They run on the CALLER's thread, so they
         // must stay trivial: the feed only does string checks and posts to the dispatcher.
@@ -253,6 +309,26 @@ public class LoggerService
     public void Warn(string source, string message, Exception? ex = null) => Log(LogLevel.Warning, source, message, ex);
     public void Error(string source, string message, Exception? ex = null) => Log(LogLevel.Error, source, message, ex);
     public void Fatal(string source, string message, Exception? ex = null) => Log(LogLevel.Fatal, source, message, ex);
+
+    // What each repeating check last logged, by key (see InfoWhenChanged).
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _lastLoggedState = new();
+
+    /// <summary>
+    /// For a check that runs every few seconds: logs <paramref name="message"/> only when
+    /// <paramref name="state"/> differs from what was last logged under <paramref name="key"/>, so
+    /// it says what it found once, then again only when that changes. The same lines every 5 to 30
+    /// seconds (DNS, Intel detection, the CPU-cap diagnostic, a thermal read) filled the diagnostic
+    /// report's 800 lines and 50 warnings and pushed real problems out of it.
+    /// </summary>
+    public void InfoWhenChanged(string source, string key, string state, string message)
+    {
+        if (_lastLoggedState.TryGetValue(key, out var last) && last == state) return;
+        _lastLoggedState[key] = state;
+        Info(source, message);
+    }
+
+    /// <summary>The same, when the message itself is the state.</summary>
+    public void InfoWhenChanged(string source, string key, string message) => InfoWhenChanged(source, key, message, message);
 
     /// <summary>
     /// Get the last N log lines as a formatted string — for the crash report.
@@ -313,8 +389,8 @@ public class LoggerService
             sb.AppendLine();
         }
 
-        sb.AppendLine("══════════════════ SESSION LOG (last 60 entries) ══════════════");
-        sb.AppendLine(GetRecentLog(60));
+        sb.AppendLine($"══════════════════ SESSION LOG (last {LogRules.ReportLines} entries) ══════════════");
+        sb.AppendLine(_decision.Keep ? GetRecentLog(LogRules.ReportLines) : LogOffNote);
         sb.AppendLine();
         sb.AppendLine("══════════════════════════════════════════════════════════════");
         sb.AppendLine("Please send this file to the Systema Discord: https://discord.gg/yYhM7mdupH");
@@ -345,12 +421,27 @@ public class LoggerService
                     .ToList();
     }
 
+    /// <summary>Returns the last <paramref name="count"/> warnings (newest last). Most problems
+    /// Systema runs into are logged as warnings.</summary>
+    public IReadOnlyList<LogEntry> GetLastWarnings(int count = 5)
+    {
+        return _ring.ToArray()
+                    .Where(e => e.Level == LogLevel.Warning)
+                    .TakeLast(count)
+                    .ToList();
+    }
+
+    /// <summary>What a report says in place of the log while "Keep a log" is off.</summary>
+    internal const string LogOffNote = "(The log is turned off: Settings > Keep a log.)";
+
     /// <summary>
     /// Builds a rich, self-contained diagnostic report intended for pasting into Discord.
     /// Includes system info, the last <paramref name="errorCount"/> errors with full stack
-    /// traces, and the last <paramref name="logLines"/> session log entries.
+    /// traces, the last <paramref name="warningCount"/> warnings, and the last
+    /// <paramref name="logLines"/> session log entries (Core/LogRules.cs sets how many).
     /// </summary>
-    public string GetDiagnosticsReport(int errorCount = 10, int logLines = 200)
+    public string GetDiagnosticsReport(int errorCount = LogRules.ReportErrors, int warningCount = LogRules.ReportWarnings,
+                                       int logLines = LogRules.ReportLines)
     {
         var sb       = new StringBuilder();
         var now      = DateTime.Now;
@@ -485,11 +576,32 @@ public class LoggerService
             }
         }
 
+        // ── Last N warnings ──────────────────────────────────────────────────
+        // Most problems are logged as warnings ("Couldn't...", "... failed"), and the report
+        // used to show only errors, so it often said "No errors" over a session full of them.
+        var warnings = GetLastWarnings(warningCount);
+        sb.AppendLine($"══════════════ LAST {warningCount} WARNINGS ({warnings.Count} found) ══════════════");
+        sb.AppendLine();
+        if (warnings.Count == 0)
+        {
+            sb.AppendLine("  ✓  No warnings recorded in this session.");
+        }
+        else
+        {
+            foreach (var w in warnings)
+            {
+                sb.AppendLine($"  {w.Timestamp:HH:mm:ss}  [{w.Source}]  {w.Message}");
+                if (!string.IsNullOrEmpty(w.StackTrace))
+                    sb.AppendLine($"    {w.StackTrace.Split('\n')[0].TrimEnd()}");
+            }
+        }
+        sb.AppendLine();
+
         // ── Recent session log ───────────────────────────────────────────────
         sb.AppendLine($"══════════════ SESSION LOG (last {logLines} entries) ═══════════════════");
         sb.AppendLine();
         var recentLog = GetRecentLog(logLines);
-        sb.AppendLine(string.IsNullOrEmpty(recentLog) ? "(no log entries)" : recentLog);
+        sb.AppendLine(!_decision.Keep ? LogOffNote : string.IsNullOrEmpty(recentLog) ? "(no log entries)" : recentLog);
         sb.AppendLine();
 
         // ── Footer ───────────────────────────────────────────────────────────
@@ -509,26 +621,9 @@ public class LoggerService
         catch { return "?"; }
     }
 
-    private static string GetDiagOs()
-    {
-        try
-        {
-            using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
-                @"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
-            if (key != null)
-            {
-                var display  = key.GetValue("DisplayVersion")     as string ?? "";
-                var build    = key.GetValue("CurrentBuildNumber") as string ?? "";
-                var edition  = key.GetValue("EditionID")          as string ?? "";
-                int buildNum = int.TryParse(build, out var b) ? b : 0;
-                // ProductName still says "Windows 10" even on Win 11 — fix from build number
-                var winVer   = buildNum >= 22000 ? "Windows 11" : "Windows 10";
-                return $"{winVer} {edition} {display} (Build {build})".Trim();
-            }
-        }
-        catch { }
-        return Environment.OSVersion.VersionString;
-    }
+    // ProductName still says "Windows 10" on Windows 11; Core/WindowsVersion.cs names it from the
+    // build number, for this report, the crash window and CrashGuard's report alike.
+    private static string GetDiagOs() => Systema.Core.WindowsVersion.Describe();
 
     private static string GetDiagRamMb()
     {
@@ -699,7 +794,9 @@ public class LoggerService
             sb.AppendLine($"  TaskSleep.ActOnFgChildren:        {tsKey?.GetValue("ActOnForegroundChildren", "not set") ?? "not set"}");
             sb.AppendLine($"  TaskSleep.ExcludeSystemServices:  {tsKey?.GetValue("ExcludeSystemServices",   "not set") ?? "not set"}");
             sb.AppendLine($"  TaskSleep.SkipBusyMinimized:      {tsKey?.GetValue("SkipBusyMinimizedApps",   "not set") ?? "not set"}");
-            sb.AppendLine($"  TaskSleep.BusyMinimizedCpu%:      {tsKey?.GetValue("BusyMinimizedCpuThresholdPercent", "not set") ?? "not set"}");
+            sb.AppendLine($"  TaskSleep.InternetUsageWakes:     {tsKey?.GetValue("InternetUsageWakesApps",  "not set") ?? "not set"}");
+            sb.AppendLine($"  TaskSleep.InternetWakeKBps:       {tsKey?.GetValue("InternetUsageWakeKBps",   "not set") ?? "not set"}");
+            sb.AppendLine("  TaskSleep.BusyApps:               internet use (while on, from the KB/s above) or 80% of a core (BusyAppRules)");
             sb.AppendLine($"  TaskSleep.SystemCpuTrigger%:      {tsKey?.GetValue("SystemCpuTriggerPercent", "not set") ?? "not set"}");
             sb.AppendLine($"  TaskSleep.ProcessCpuStop%:        {tsKey?.GetValue("ProcessCpuStopPercent",   "not set") ?? "not set"}");
             sb.AppendLine($"  TaskSleep.TimeOverQuotaMs:        {tsKey?.GetValue("TimeOverQuotaMs",         "not set") ?? "not set"}");

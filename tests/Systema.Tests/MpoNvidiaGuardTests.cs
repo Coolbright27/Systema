@@ -71,7 +71,9 @@ public class MpoNvidiaGuardTests
 
         var rules = Read("src", "Systema", "Core", "RecommendationRules.cs");
         Assert.Contains("WantsMpoDisabled(PcProfile pc) => !pc.HasNvidiaGpu;", rules);
-        Assert.Contains("nvidia = new NvidiaGpuService().DetectNvidiaAdapters().Count > 0", rules);
+        // The real adapter list decides (it's also read for Frame Generation cards).
+        Assert.Contains("var adapters = new NvidiaGpuService().DetectNvidiaAdapters();", rules);
+        Assert.Contains("nvidia   = adapters.Count > 0;", rules);
     }
 
     [Fact]

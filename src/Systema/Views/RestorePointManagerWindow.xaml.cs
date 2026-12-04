@@ -6,8 +6,10 @@
 // Uses RestorePointService directly (simple one-off dialog, not MVVM).
 //
 // ACTIONS
-//   Create → prompts for a description → RestorePointService.CreateAsync
-//   Delete → confirmation dialog → RestorePointService.DeleteRestorePointAsync
+//   Create → prompts for a description → RestorePointService.CreateAsync, which says
+//            honestly when Windows skipped it (Core/RestorePointRules.cs)
+//   Open System Protection → RestorePointService.OpenSystemProtection, where Windows
+//            deletes restore points itself (Systema's own delete never worked)
 //   Restore My PC → RestorePointService.OpenSystemRestoreWizard (rstrui.exe)
 //   Refresh → reload the list
 // ════════════════════════════════════════════════════════════════════════════
@@ -116,49 +118,10 @@ public partial class RestorePointManagerWindow : Window
         }
     }
 
-    // ── Delete ────────────────────────────────────────────────────────────────
+    // ── Delete (Windows' own System Protection) ───────────────────────────────
 
-    private async void DeleteBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is not WpfButton btn || btn.Tag is not int seqNum) return;
-
-        var point = _points.FirstOrDefault(p => p.SequenceNumber == seqNum);
-        if (point == null) return;
-
-        var confirm = MessageBox.Show(
-            $"Are you sure you want to delete this restore point?\n\n" +
-            $"  {point.FormattedDate}  —  {point.Description}\n\n" +
-            "This cannot be undone.",
-            "Delete Restore Point",
-            MessageBoxButton.YesNo,
-            MessageBoxImage.Warning,
-            MessageBoxResult.No);
-
-        if (confirm != MessageBoxResult.Yes) return;
-
-        SetStatus("Deleting restore point…");
-        CreateBtn.IsEnabled  = false;
-        RefreshBtn.IsEnabled = false;
-
-        try
-        {
-            var result = await _service.DeleteRestorePointAsync(seqNum);
-            SetStatus(result.Success
-                ? $"✓ {result.Message}"
-                : $"✗ {result.Message}");
-
-            if (result.Success) await LoadPointsAsync();
-        }
-        catch (Exception ex)
-        {
-            SetStatus($"Error: {ex.Message}");
-        }
-        finally
-        {
-            CreateBtn.IsEnabled  = true;
-            RefreshBtn.IsEnabled = true;
-        }
-    }
+    private void SystemProtectionBtn_Click(object sender, RoutedEventArgs e) =>
+        _service.OpenSystemProtection();
 
     // ── Restore wizard ────────────────────────────────────────────────────────
 

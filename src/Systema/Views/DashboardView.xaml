@@ -189,7 +189,7 @@
                                TextTrimming="CharacterEllipsis"/>
                     <TextBlock Text="{Binding DeviceModel, Mode=OneWay}" Style="{StaticResource BodyText}"
                                Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
-                    <TextBlock Text="Systema v0.7.368" FontSize="13" Margin="0,4,0,0"
+                    <TextBlock Text="Systema v0.7.401" FontSize="13" Margin="0,4,0,0"
                                Foreground="{DynamicResource AccentBlueBrush}" FontFamily="{StaticResource SmallFont}"/>
                 </StackPanel>
 
@@ -494,7 +494,8 @@
                                             <Button Content="Apply" Style="{StaticResource PrimaryButton}" Padding="22,7"
                                                     Command="{Binding ApplyRecommendationCommand}"
                                                     CommandParameter="{Binding CurrentRecommendation}"/>
-                                            <Button Content="Not now" Style="{StaticResource GhostButton}" Padding="18,7" Margin="8,0,0,0"
+                                            <Button Content="Dismiss" Style="{StaticResource GhostButton}" Padding="18,7" Margin="8,0,0,0"
+                                                    ToolTip="Stops suggesting this. You can bring it back from Dismissed."
                                                     Command="{Binding DismissRecommendationCommand}"
                                                     CommandParameter="{Binding CurrentRecommendation}"/>
                                         </StackPanel>
@@ -531,7 +532,7 @@
                                     <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                         <TextBlock Text="You're all set" Style="{StaticResource BodyText}"
                                                    FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}"/>
-                                        <TextBlock Text="Auto Pilot is keeping your PC tuned. We'll add a suggestion here if something new comes up."
+                                        <TextBlock Text="{Binding AllSetText}"
                                                    Style="{StaticResource CaptionText}" TextWrapping="Wrap" Margin="0,2,0,0"/>
                                     </StackPanel>
                                 </Grid>

@@ -87,7 +87,10 @@ public static class RunningApps
         return pids;
     }
 
-    private static string? ImagePath(int pid)
+    /// <summary>A running process's executable path, or null when it can't be read (it has exited,
+    /// or it's protected). Asks only for the limited query access Task Manager uses. Also used by
+    /// Game Boost's RAM trim rules to recognise a game by the library it's installed in.</summary>
+    internal static string? ImagePath(int pid)
     {
         IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
         if (h == IntPtr.Zero) return null;

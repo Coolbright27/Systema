@@ -55,9 +55,10 @@ public class WholeAppNapTests
     public void LaunchBoost_YoungParentCountsOnlyIfTheShellStartedIt()
     {
         Systema.Core.LaunchFacts Young(bool shellStartedIt) => new(
-            Boostable: true, ParentPid: 42, ParentBoosted: false,
+            Boostable: true, InGameLibrary: new(() => false), ParentPid: 42, ParentBoosted: false,
             ParentNapped: new(() => false), ParentName: new(() => "MicrosoftEdgeUpdate"),
-            ParentAge: new(() => TimeSpan.FromSeconds(3)), ParentStartedByShell: new(() => shellStartedIt));
+            ParentAge: new(() => TimeSpan.FromSeconds(3)), ParentStartedByShell: new(() => shellStartedIt),
+            StoreApp: new(() => false), BackgroundActivation: new(() => false));
 
         Assert.Equal(Systema.Core.LaunchAction.Skip,  Systema.Core.LaunchBoostRules.Decide(Young(shellStartedIt: false)).Action);
         Assert.Equal(Systema.Core.LaunchAction.Boost, Systema.Core.LaunchBoostRules.Decide(Young(shellStartedIt: true)).Action);

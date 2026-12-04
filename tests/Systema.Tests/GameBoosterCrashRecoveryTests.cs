@@ -416,44 +416,12 @@ public class GameBoosterCrashRecoveryTests : IDisposable
     }
 
     // ══════════════════════════════════════════════════════════════════════════
-    // 5. WIFI / BLUETOOTH RACE CONDITION GAP
-    //    Documents the known gap: WifiRadioDisabled / BluetoothRadioDisabled
-    //    are set asynchronously via Task.Run but PersistBoostState reads them
-    //    synchronously. A crash after the async tasks finish but before a
-    //    re-persist would leave the state file with false for these flags.
+    // 5. WIFI / BLUETOOTH (gap fixed in 0.7.372)
+    //    The radios used to be switched off on fire-and-forget workers AFTER the
+    //    state file was written, so a crash left the flags false and recovery left
+    //    the radio off. They are now switched inline and written to the state file
+    //    just before they go off. GameBoostExitTests pins that against the source.
     // ══════════════════════════════════════════════════════════════════════════
-
-    [Fact]
-    public void WifiBluetoothGap_SnapshotBeforeAsyncCompletes_FlagsAreStillFalse()
-    {
-        // Simulates the race: persist runs synchronously immediately after
-        // ApplyBoostOptions returns, but the Task.Run for Wifi/BT hasn't finished yet.
-        bool wifiDisabledFlag  = false;  // _wifiRadioDisabled at time of persist (async not done)
-        bool btDisabledFlag    = false;  // _bluetoothRadioDisabled at time of persist
-
-        var snap = new BoostStateSnapshot
-        {
-            GameName           = "Fortnite",
-            WifiRadioDisabled  = wifiDisabledFlag,
-            BluetoothRadioDisabled = btDisabledFlag,
-        };
-
-        // This is what PersistBoostState captures at this moment.
-        var json = Serialize(snap);
-        File.WriteAllText(BoostStateTmp, json);
-        File.Move(BoostStateTmp, BoostStatePath, overwrite: true);
-
-        // Async tasks then complete and set the real flags to true in memory,
-        // but the state file still has false — this is the gap.
-        // If crash happens now, recovery will NOT restore Wifi/BT.
-        var persisted = Deserialize(File.ReadAllText(BoostStatePath))!;
-        Assert.False(persisted.WifiRadioDisabled,
-            "GAP: state file was written before async wifi task completed — " +
-            "crash here means wifi would not be restored on next startup");
-        Assert.False(persisted.BluetoothRadioDisabled,
-            "GAP: state file was written before async bt task completed — " +
-            "crash here means bluetooth would not be restored on next startup");
-    }
 
     // ══════════════════════════════════════════════════════════════════════════
     // 6. WSEARCH START VALUE GAP

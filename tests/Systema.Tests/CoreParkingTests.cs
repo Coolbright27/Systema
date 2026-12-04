@@ -1,6 +1,7 @@
 using System;
 using System.Linq;
 using System.IO;
+using Systema.Services;
 using Xunit;
 
 namespace Systema.Tests;
@@ -32,6 +33,7 @@ public class CoreParkingTests
         "CpShortThreadPolicyGuid",
         "CpBoostModeGuid", "CpEppPolicyGuid", "CpDecreasePolicyGuid",
         "CpDecreaseTimeGuid", "CpIdleScalingGuid",
+        "CpIncreasePolicyGuid", "CpIncreaseTimeGuid", "CpOverUtilizationGuid",   // waking under load (0.7.400)
     };
 
     private static string Service() => Read("src", "Systema", "Services", "CoreParkingService.cs");
@@ -53,34 +55,25 @@ public class CoreParkingTests
     }
 
     // Apply and remove used to enumerate different setting lists, so disabling left the clock
-    // floor and the latency-hint pool pinned at 0 permanently. One list now feeds both.
+    // floor and the latency-hint pool pinned at 0 permanently. Off now goes over the very list on
+    // writes (ParkingSettings), so it can't miss one, the parked P-state and the hybrid-only
+    // short-thread policy included.
     [Fact]
     public void ApplyAndRemoveUseTheSameSettingList()
     {
         var src = Service();
+        int i = src.IndexOf("private static (string Guid, int Ac, int Dc)[] ParkingSettings", StringComparison.Ordinal);
+        Assert.True(i > 0);
+        // ParkingSettings adds the hybrid-only entry AFTER the initializer, so scan the whole method.
+        var block = src[i..src.IndexOf("return settings.ToArray();", i, StringComparison.Ordinal)];
+        Assert.Equal(AllSettingNames.OrderBy(n => n), AllSettingNames.Where(n => block.Contains(n, StringComparison.Ordinal)).OrderBy(n => n));
 
-        // Apply writes (guid, value) pairs; remove only needs the guids. Different shapes, but
-        // they must name the SAME settings, or a disable leaves some of them written forever.
-        string[] Names(string declStart)
-        {
-            int i = src.IndexOf(declStart, StringComparison.Ordinal);
-            Assert.True(i > 0, declStart + " not found");
-            int open = src.IndexOf('{', i);
-            // ParkingSettings adds the hybrid-only entry AFTER the initializer, so scan the whole
-            // method rather than just the braces, or a conditional setting reads as missing.
-            int close = declStart.Contains("ParkingSettings", StringComparison.Ordinal)
-                        ? src.IndexOf("return settings.ToArray();", open, StringComparison.Ordinal)
-                        : src.IndexOf("};", open, StringComparison.Ordinal);
-            var block = src[open..close];
-            return AllSettingNames.Where(n => block.Contains(n, StringComparison.Ordinal))
-                                  .OrderBy(n => n).ToArray();
-        }
-
-        var applied = Names("private static (string Guid, int Ac, int Dc)[] ParkingSettings");
-        var removed = Names("private static readonly string[] ParkingSettingGuids");
-
-        Assert.NotEmpty(applied);
-        Assert.Equal(applied, removed);
+        int m = src.IndexOf("private static int PutBackPlans()", StringComparison.Ordinal);
+        Assert.True(m > 0);
+        var off = src[m..src.IndexOf("private static int PutBackValue", m, StringComparison.Ordinal)];
+        Assert.Contains("var values    = ParkingSettings(floorPercent: 0);", off);
+        Assert.Contains("foreach (var (guid, ac, dc) in values)", off);
+        Assert.DoesNotContain("ParkingSettingGuids", src);   // no second, hand-copied list
     }
 
     // The boot task used to run a hardcoded "CPMINCORES 10" powercfg string. It kept enforcing
@@ -112,42 +105,39 @@ public class CoreParkingTests
         Assert.DoesNotContain("(CpParkedPerfStateGuid,              floorPercent,", src);
     }
 
-    // Removal still has to cover it, or disabling leaves parked cores pinned to Deepest.
-    [Fact]
-    public void RemovalCoversTheParkedPerformanceState()
-    {
-        var src = Service();
-        int decl = src.IndexOf("private static readonly string[] ParkingSettingGuids", StringComparison.Ordinal);
-        Assert.True(decl > 0);
-        Assert.Contains("CpParkedPerfStateGuid", src[decl..(decl + 500)]);
-    }
-
     // Off does NOT mean "Windows default" for min cores. Balanced ships AC=100, and 100 means
-    // nothing is ever parked while plugged in. 5 keeps light parking instead of none.
+    // nothing is ever parked while plugged in. 5 keeps light parking instead of none (when the
+    // plan's own value from before isn't known; Core/CoreEfficiencyOffRules.cs).
     [Fact]
     public void TurningItOffLeavesMinCoresAtFivePercent()
     {
         var src = Service();
         Assert.Contains("MinCoresWhenDisabled       = 5", src);
 
-        int off = src.IndexOf("DisableForcedCoreParking", StringComparison.Ordinal);
+        int off = src.IndexOf("public Task<TweakResult> DisableForcedCoreParking", StringComparison.Ordinal);
         Assert.True(off > 0);
-        Assert.Contains("SetMinCoresEverywhere(MinCoresWhenDisabled)", src[off..(off + 1500)]);
+        Assert.Contains("int plans = PutBackPlans();", src[off..(off + 1500)]);
+
+        int m = src.IndexOf("private static int PutBackValue", StringComparison.Ordinal);
+        Assert.True(m > 0);
+        Assert.Contains("OffValue:            guid == CpMinCoresGuid ? MinCoresWhenDisabled : (int?)null,", src[m..(m + 2500)]);
     }
 
-    // Both AC and DC, on the active plan and every scheme.
+    // Max Life's min cores: both AC and DC, on the active plan (Power Saver, right after the switch).
+    // It used to claim every scheme as well, through a registry loop Windows refuses.
     [Fact]
-    public void MinCoresIsWrittenForBothAcAndDcEverywhere()
+    public void MaxLifeMinCoresIsWrittenForBothAcAndDcOnTheActivePlan()
     {
         var src = Service();
-        int m = src.IndexOf("public static void SetMinCoresEverywhere", StringComparison.Ordinal);
+        int m = src.IndexOf("public static void SetMinCoresOnActivePlan", StringComparison.Ordinal);
         Assert.True(m > 0);
 
-        var body = src[m..(m + 2000)];
+        var body = src[m..src.IndexOf("private static int ApplyViaPowercfg", m, StringComparison.Ordinal)];
         Assert.Contains("setacvalueindex", body);
         Assert.Contains("setdcvalueindex", body);
-        Assert.Contains("SCHEME_CURRENT", body);      // the active plan
-        Assert.Contains("GetSubKeyNames", body);      // ...and all of them
+        Assert.Contains("SCHEME_CURRENT", body);
+        Assert.DoesNotContain("GetSubKeyNames", body);
+        Assert.DoesNotContain("SetMinCoresEverywhere", src);   // the old name promised every plan
     }
 
     // Max Life is a battery mode, not a parking mode, so it has to drive min cores itself
@@ -159,32 +149,27 @@ public class CoreParkingTests
 
         // Every Max Life path must set it, not just the button.
         int calls = 0;
-        for (int i = vm.IndexOf("SetMinCoresEverywhere(0)", StringComparison.Ordinal); i >= 0;
-                 i = vm.IndexOf("SetMinCoresEverywhere(0)", i + 1, StringComparison.Ordinal)) calls++;
+        for (int i = vm.IndexOf("SetMinCoresOnActivePlan(0)", StringComparison.Ordinal); i >= 0;
+                 i = vm.IndexOf("SetMinCoresOnActivePlan(0)", i + 1, StringComparison.Ordinal)) calls++;
         Assert.True(calls >= 2, "expected every Max Life path to park; found " + calls);
     }
 
     // Deleting the registry override looks like the way to restore a default, but writes to
     // PowerSchemes are refused even elevated ("Requested registry access is not allowed" on all
     // 2020 schemes in the live log). The deletes silently failed, so the clock floor and parked
-    // P-state stayed pinned after a disable. Restoration has to go through powercfg.
+    // P-state stayed pinned after a disable. Putting back goes through powercfg, by plan GUID.
     [Fact]
     public void DisableRestoresDefaultsThroughPowercfgNotRegistryDeletes()
     {
         var src = Service();
-        Assert.Contains("RestoreDefaultsViaPowercfg", src);
-
-        int off = src.IndexOf("DisableForcedCoreParking", StringComparison.Ordinal);
-        Assert.Contains("RestoreDefaultsViaPowercfg();", src[off..(off + 2000)]);
-
-        int m = src.IndexOf("private static void RestoreDefaultsViaPowercfg", StringComparison.Ordinal);
+        int m = src.IndexOf("private static int PutBackValue", StringComparison.Ordinal);
         Assert.True(m > 0);
         var body = src[m..(m + 2500)];
 
-        // Reads the real default rather than inventing one, and writes both rails.
+        // Reads the real default rather than inventing one, and writes both rails of that plan.
         Assert.Contains("WindowsDefault(", body);
-        Assert.Contains("setacvalueindex", body);
-        Assert.Contains("setdcvalueindex", body);
+        Assert.Contains("/setacvalueindex {plan}", body);
+        Assert.Contains("/setdcvalueindex {plan}", body);
     }
 
     // Every setting apply touches must be restorable, or "off" leaves something behind.
@@ -192,13 +177,13 @@ public class CoreParkingTests
     public void RestorationCoversEverySettingApplyWrites()
     {
         var src = Service();
-        int m = src.IndexOf("private static void RestoreDefaultsViaPowercfg", StringComparison.Ordinal);
+        int m = src.IndexOf("private static int PutBackPlans()", StringComparison.Ordinal);
         var body = src[m..(m + 2500)];
 
         // It iterates the same list apply uses, rather than a hand-copied subset that can drift.
         Assert.Contains("ParkingSettings(", body);
 
-        // Min cores is the one deliberate exception: the caller sets it to 5 instead.
+        // Min cores is the one deliberate exception: unknown goes to 5 instead.
         Assert.Contains("MinCoresWhenDisabled", src);
     }
 
@@ -288,8 +273,8 @@ public class CoreParkingTests
         Assert.Contains("BoostEfficientAggressive = 4", src);
 
         // EPP differs by rail on purpose: unplugged leans harder on efficiency.
-        Assert.Contains("EppAc = 50", src);
-        Assert.Contains("EppDc = 70", src);
+        Assert.Contains("EppAc = 25", src);
+        Assert.Contains("EppDc = 58", src);
 
         // The parking timers stay at Windows' defaults. Forcing them faster parked every idle
         // core at once and then had to unpark them all on the next spike, which hitched games
@@ -299,7 +284,26 @@ public class CoreParkingTests
         Assert.Contains("IdleScalingOn     = 1", src);
     }
 
-    // EPP is 50 on AC and 70 on DC, so a single shared value per setting cannot express it.
+    // 0.7.401, the user's values: plugged in below Windows' 33 so the CPU answers faster than
+    // stock; on battery a little past Windows' 50 toward efficiency. Was 50/70, slower than stock.
+    [Theory]
+    [InlineData("381b4222-f694-41f0-9685-ff5bb260df2e")]   // Balanced
+    [InlineData("a1841308-3541-4fab-bc81-f71556f20b4a")]   // Power saver
+    public void EnergyPreference_Is25PluggedIn_And58OnBattery(string plan)
+    {
+        var epp = CoreParkingService.SettingsFor(plan).Single(s => s.Guid == "36687f9e-e3a5-4dbf-b1dc-15eb381c6863");
+        Assert.Equal((25, 58), (epp.Ac, epp.Dc));
+    }
+
+    [Fact]
+    public void TheCardSaysPluggedInIsFaster()
+    {
+        var view = Read("src", "Systema", "Views", "ToolsView.xaml");
+        Assert.Contains("up faster than with Windows' own setting", view);
+        Assert.Contains("little toward saving power", view);
+    }
+
+    // EPP is 25 on AC and 58 on DC, so a single shared value per setting cannot express it.
     [Fact]
     public void SettingsCarrySeparateAcAndDcValues()
     {
@@ -343,17 +347,15 @@ public class CoreParkingTests
         Assert.Contains("CountEcoreLogicalProcessors() > 0", src[m..(m + 900)]);
     }
 
-    // 2020 schemes produced 2020 identical warnings per disable, burying every other log line.
+    // Windows refuses registry writes to the power plans even elevated, so the loops that tried
+    // them across 2,020 plans only cost time and warnings (and one had a typo so it never even
+    // tried). They're gone: every write goes through powercfg.
     [Fact]
-    public void RegistryCleanupBailsInsteadOfWarningPerScheme()
+    public void NothingWritesThePowerPlansInTheRegistry()
     {
         var src = Service();
-        int m = src.IndexOf("private static int RemoveCoreParkingOverrides", StringComparison.Ordinal);
-        Assert.True(m > 0);
-        var body = src[m..(m + 3000)];
-
-        Assert.Contains("catch (UnauthorizedAccessException)", body);
-        Assert.Contains("if (cleaned == 0) break;", body);
+        foreach (var write in new[] { "CreateSubKey(", ".SetValue(", ".DeleteValue(", "writable: true", "RemoveCoreParkingOverrides", "WriteSchemeValue" })
+            Assert.DoesNotContain(write, src);
     }
     // Enable used to report failure when the boot task failed, even though the settings had
     // already applied. The caller only recorded the feature as enabled on success, so the values
@@ -380,7 +382,8 @@ public class CoreParkingTests
         Assert.Contains("private static int ApplyViaPowercfg", src);
 
         int m = src.IndexOf("private static int ApplyCoreParking", StringComparison.Ordinal);
-        int e = src.IndexOf("private static int RemoveCoreParkingOverrides", m, StringComparison.Ordinal);
+        int e = src.IndexOf("public static void SetMinCoresOnActivePlan", m, StringComparison.Ordinal);
+        Assert.True(m > 0 && e > m);
         var body = src[m..e];
         Assert.Contains("return applied;", body);
         Assert.DoesNotContain("return updated;", body);
@@ -406,12 +409,17 @@ public class CoreParkingTests
     public void DisableDoesNotRaiseThePcoreFloorAboveStock()
     {
         var src = Service();
-        int m = src.IndexOf("public static void SetMinCoresEverywhere", StringComparison.Ordinal);
+        int m = src.IndexOf("private static int PutBackValue", StringComparison.Ordinal);
         Assert.True(m > 0);
-        var body = src[m..(m + 1500)];
+        var body = src[m..(m + 2500)];
+        Assert.Contains("guid == CpMinCoresGuid ? MinCoresWhenDisabled", body);   // class 0 only
+        Assert.DoesNotContain("CpMinCoresClass1Guid ? MinCoresWhenDisabled", body);
 
-        Assert.Contains("CpMinCoresGuid", body);
-        Assert.DoesNotContain("CpMinCoresClass1Guid", body);
+        // Max life's write is class 0 only too.
+        int s = src.IndexOf("public static void SetMinCoresOnActivePlan", StringComparison.Ordinal);
+        var max = src[s..src.IndexOf("private static int ApplyViaPowercfg", s, StringComparison.Ordinal)];
+        Assert.Contains("CpMinCoresGuid", max);
+        Assert.DoesNotContain("CpMinCoresClass1Guid", max);
     }
 }
 

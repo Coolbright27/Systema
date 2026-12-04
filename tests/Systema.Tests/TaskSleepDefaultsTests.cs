@@ -94,10 +94,17 @@ public class TaskSleepDefaultsTests
     }
 
     [Fact]
-    public void TaskSleepSettings_BusyMinimizedCpuThreshold_DefaultIs20()
+    public void BusyApps_AreJudgedByInternetUseOrMostOfOneCore()
     {
+        // Was 20% of the WHOLE CPU: three full cores on a 16-thread processor.
+        Assert.Null(typeof(TaskSleepSettings).GetProperty("BusyMinimizedCpuThresholdPercent"));
+        Assert.Equal(0.8, Systema.Core.BusyAppRules.CoreShare);
+
+        // Internet use counts by default, from 512 KB/s (0.7.377; it was a fixed 64 KB/s).
         var s = new TaskSleepSettings();
-        Assert.Equal(20, s.BusyMinimizedCpuThresholdPercent);
+        Assert.True(s.InternetUsageWakesApps);
+        Assert.Equal(512, s.InternetUsageWakeKBps);
+        Assert.Equal(Systema.Core.BusyAppRules.DefaultWakeAtKBps, s.InternetUsageWakeKBps);
     }
 
     [Fact]

@@ -49,6 +49,18 @@ public sealed partial class TaskSleepService
         catch { return long.MaxValue; }
     }
 
+    /// <summary>Windows' memory load: the percent of physical memory in use, as Task Manager's
+    /// "In use" shows it. 0 when it can't be read.</summary>
+    private static int GetMemoryInUsePercent()
+    {
+        try
+        {
+            var m = new MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>() };
+            return GlobalMemoryStatusEx(ref m) ? (int)m.dwMemoryLoad : 0;
+        }
+        catch { return 0; }
+    }
+
     // ── P/Invoke declarations ──────────────────────────────────────────────────
 
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -177,6 +189,13 @@ public sealed partial class TaskSleepService
     private static extern int NtSetInformationProcess(
         IntPtr hProcess, int processInformationClass,
         ref int processInformation, int processInformationLength);
+
+    // Reads a process's command line (Launch Boost: did Windows start this Store app for background
+    // work?). Needs only PROCESS_QUERY_LIMITED_INFORMATION.
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryInformationProcess(
+        IntPtr hProcess, int processInformationClass,
+        IntPtr processInformation, int processInformationLength, out int returnLength);
 
     [DllImport("psapi.dll", SetLastError = true)]
     private static extern bool EmptyWorkingSet(IntPtr hProcess);

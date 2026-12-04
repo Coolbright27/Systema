@@ -2,11 +2,16 @@
 // CoreParkingService.cs  ·  Core Efficiency: park more cores, run the rest cooler
 // ════════════════════════════════════════════════════════════════════════════
 //
-// This drives THIRTEEN power settings, not one, in two groups:
+// This drives SIXTEEN power settings, not one, in three groups:
 //
 //   Parking      how many cores sleep, how deeply, and how fast they get there:
 //                min cores (per efficiency class), the latency-hint "ready" pool,
 //                parked performance state, decrease policy and decrease time.
+//
+//   Waking       how fast sleeping cores come back when work arrives (0.7.400):
+//                increase policy, increase time and the overutilization threshold.
+//                Every sleeping core wakes at once, as soon as the awake ones get
+//                busy, and they still go back to sleep gradually once it's quiet.
 //
 //   Heat         how hard the AWAKE cores work, which on a laptop is where most
 //                of the heat comes from: boost mode, energy performance
@@ -14,9 +19,10 @@
 //
 // HOW VALUES ACTUALLY GET WRITTEN
 //   Direct registry writes to HKLM\...\Power\User\PowerSchemes are REFUSED even
-//   from an elevated process. Every real write goes through powercfg against
-//   SCHEME_CURRENT, which holds the privilege we do not. The registry loop is
-//   kept as best effort and bails on the first refusal.
+//   from an elevated process. Every write goes through powercfg, which can address
+//   any plan by its GUID (SCHEME_CURRENT for the active one). Reads come straight
+//   from the registry, which IS readable. (There used to be registry write loops
+//   "across every scheme"; they never wrote anything and are gone.)
 //
 //   Because writes target the ACTIVE plan, switching plans lands on an
 //   unconfigured one. Three things re-apply: the app at startup, the
@@ -26,10 +32,19 @@
 // ON / OFF
 //   On   every setting written to the active plan; min cores 0 (see the hybrid
 //        note in ParkingSettings, where E-cores deliberately keep a slice awake).
-//   Off  every setting restored to Windows' own per-scheme default read out of
-//        DefaultPowerSchemeValues, EXCEPT class-0 min cores which goes to 5.
-//        That is deliberate and not the Windows default: Balanced ships AC=100,
-//        and 100 means nothing ever parks while plugged in.
+//        EXCEPT High Performance and Ultimate Performance: those get their best
+//        performance instead (PerformancePlanSettings), fixed by GUID at every
+//        start (older versions slowed them down) and kept that way by the watch.
+//        Before the first write to a plan, that plan's own values are kept
+//        (PlanOriginals in Core/CoreEfficiencyOffRules.cs).
+//   Off  EVERY plan on the PC goes through Core/CoreEfficiencyOffRules.cs, not
+//        just the active one: the watch put the values into each plan that was
+//        active. Plans Core Efficiency changed get their own values back, or
+//        Windows' own per-scheme default (DefaultPowerSchemeValues) where unknown,
+//        EXCEPT class-0 min cores which then goes to 5. That is deliberate and
+//        not the Windows default: Balanced ships AC=100, and 100 means nothing
+//        ever parks while plugged in. High Performance and Ultimate are left at
+//        full speed, and plans Core Efficiency never touched are left alone.
 //
 // A NOTE ON COMMENTS IN THIS FILE
 //   "Keep the PC awake" was broken for months because a comment here asserted
@@ -55,9 +70,10 @@ namespace Systema.Services;
 /// Core Efficiency: parks idle CPU cores and lowers what the awake ones cost.
 ///
 /// See the file header for the full setting list and how writes actually land.
-/// The short version: thirteen power settings, written to the ACTIVE plan through
+/// The short version: sixteen power settings, written to the ACTIVE plan through
 /// powercfg because direct registry writes are refused, and re-applied at startup,
 /// at boot, and whenever the plan changes or the values are reset by something else.
+/// Turning it off puts back every plan it changed (Core/CoreEfficiencyOffRules.cs).
 /// </summary>
 public class CoreParkingService
 {
@@ -118,13 +134,14 @@ public class CoreParkingService
     private const string CpShortThreadPolicyGuid    = "bae08b81-2d5e-4688-ad6a-13243356654b";
     private const int    ShortThreadPreferEfficient = 4;
 
-    // What min cores goes back to when Core Efficiency is switched OFF.
+    // What min cores (efficiency class 0) goes back to when Core Efficiency is switched OFF and the
+    // plan's own value from before isn't known.
     //
     // NOTE: this is a deliberate choice, not the Windows default. Balanced actually ships
     // min cores at AC=100 / DC=10, and AC=100 means no core is ever parked while plugged in.
     // 5 leaves light parking in place instead of switching parking off entirely, which is the
-    // requested off-state. Every OTHER setting still reverts to its true Windows default by
-    // having its override deleted.
+    // requested off-state. Every OTHER setting goes back to the plan's own value, or to its true
+    // Windows default when that isn't known (Core/CoreEfficiencyOffRules.cs).
     private const int    MinCoresWhenDisabled       = 5;
 
 
@@ -271,12 +288,18 @@ public class CoreParkingService
     private const int    BoostEfficientAggressive = 4;
 
     // Energy performance preference: 0 = all performance, 100 = all efficiency. Windows ships 33
-    // on AC and 50 on battery. Raising it biases toward lower voltage for the same work. This is
-    // the best heat-per-latency trade available, because Speed Shift retargets in well under a
-    // millisecond, unlike capping maximum processor state which is felt immediately.
+    // on AC and 50 on battery. The higher it is, the more slowly the CPU speeds up when work
+    // arrives and the lower it clocks, which you feel as a small lag when you start something.
+    //
+    // Plugged in it sits BELOW Windows' own, so the CPU answers faster than stock: power from the
+    // outlet pays for responsiveness, and parking, the efficient boost and the 0% clock floor
+    // still keep an idle machine cool. On battery it leans a little past Windows toward
+    // efficiency. Values picked by the user on 2026-12-03 (0.7.401); before that they were 50
+    // and 70, slower to respond than stock Windows on both. EarlierValues keeps those so turning
+    // Core Efficiency off still recognises them in a plan that hasn't been active since.
     private const string CpEppPolicyGuid = "36687f9e-e3a5-4dbf-b1dc-15eb381c6863";
-    private const int    EppAc = 50;
-    private const int    EppDc = 70;   // unplugged, lean harder on efficiency
+    private const int    EppAc = 25;
+    private const int    EppDc = 58;   // unplugged, a little past Windows (50) toward efficiency
 
     // How many cores to park in one step when load drops, and how long a core must look idle
     // before it is parked. Both sit at Windows' own defaults, deliberately.
@@ -300,6 +323,31 @@ public class CoreParkingService
 
     private const string CpDecreaseTimeGuid  = "dfd10d17-d5eb-45dd-877a-9a34ddd15c82";
     private const int    DecreaseTimeDefault = 10;
+
+    // ── Waking under load (0.7.400) ───────────────────────────────────────────
+    //
+    // The other direction from the note above, and the one that costs nothing at idle. Windows'
+    // Balanced wakes parked cores cautiously: the number it thinks is ideal, only after three
+    // checks, and only once the awake cores are 85% busy. Measured on an i7-11800H under a sudden
+    // full load, 2 to 4 of 16 logical processors stayed parked at times with work queued for all
+    // of them. So when work arrives, every sleeping core now wakes at once, at the first check,
+    // once the awake ones are 60% busy (Windows' own High Performance line). Parking stays exactly
+    // as gradual as before (decrease policy and time above), so cores still go back to sleep once
+    // it's quiet: waking all at once and sleeping gradually keeps them awake through bursty work,
+    // the opposite of the old swing, which came from PARKING all at once.
+    //
+    // Increase policy values: 0 Ideal, 1 Single core, 2 All possible cores, 3 One eighth cores.
+    private const string CpIncreasePolicyGuid = "c7be0679-2817-4d69-9d02-519a537ed0c6";
+    private const int    IncreaseAllPossible  = 2;
+
+    // In parking check intervals. 1 is the shortest Windows accepts; Balanced uses 3.
+    private const string CpIncreaseTimeGuid  = "2ddd5a84-5a71-437e-912a-db0b8c788732";
+    private const int    IncreaseTimeFastest = 1;
+
+    // How busy an awake core gets before it counts as overworked and more cores wake. Balanced
+    // uses 85; Windows' High Performance plan uses 60.
+    private const string CpOverUtilizationGuid = "943c8cb6-6f93-4227-ad87-e9a3feec08d1";
+    private const int    OverUtilizationEarly  = 60;
 
     // Scales the idle-entry thresholds with load so cores reach deeper C-states sooner.
     // 0 Disable scaling (default), 1 Enable scaling.
@@ -332,6 +380,11 @@ public class CoreParkingService
             (CpDecreasePolicyGuid,  DecreaseIdeal,            DecreaseIdeal),
             (CpDecreaseTimeGuid,    DecreaseTimeDefault,      DecreaseTimeDefault),
             (CpIdleScalingGuid,     IdleScalingOn,            IdleScalingOn),
+
+            // Waking under load: all at once, at the first check, once the awake cores are busy.
+            (CpIncreasePolicyGuid,  IncreaseAllPossible,      IncreaseAllPossible),
+            (CpIncreaseTimeGuid,    IncreaseTimeFastest,      IncreaseTimeFastest),
+            (CpOverUtilizationGuid, OverUtilizationEarly,     OverUtilizationEarly),
         };
 
         // Hybrid only. On a homogeneous CPU there is no efficient tier to prefer, so writing it
@@ -342,16 +395,74 @@ public class CoreParkingService
         return settings.ToArray();
     }
 
-    /// <summary>Same set, for removal, where the values do not matter.</summary>
-    private static readonly string[] ParkingSettingGuids =
+    // ── High Performance and Ultimate Performance: full speed, never efficiency ──
+    //
+    // Picking one of those plans means you asked for speed. Older versions wrote the efficiency
+    // values into whichever plan was active, these two included: cores parked, clocks floored at
+    // 0%, efficient boost, EPP 50. So while Core Efficiency is on, these two get their best
+    // performance instead, every time they're applied, and the plan watch puts it back if
+    // anything changes it. Values are Windows' own High Performance ones, raised to the maximum
+    // where Windows leaves room (P-core parking, the latency pool, the battery clock floor).
+    private static (string Guid, int Ac, int Dc)[] PerformancePlanSettings()
     {
-        CpMinCoresGuid, CpMinCoresClass1Guid,
-        CpLatencyHintMinUnparkedGuid, CpLatencyHintMinUnparkedClass1Guid,
-        ProcThrottleMinGuid, ProcThrottleMinClass1Guid,
-        CpParkedPerfStateGuid, CpParkedPerfStateClass1Guid,
-        CpShortThreadPolicyGuid,
-        CpBoostModeGuid, CpEppPolicyGuid, CpDecreasePolicyGuid,
-        CpDecreaseTimeGuid, CpIdleScalingGuid,
+        var settings = new List<(string Guid, int Ac, int Dc)>
+        {
+            (CpMinCoresGuid,                     100, 100),   // no core ever parks
+            (CpMinCoresClass1Guid,               100, 100),
+            (CpLatencyHintMinUnparkedGuid,       100, 100),
+            (CpLatencyHintMinUnparkedClass1Guid, 100, 100),
+            (ProcThrottleMinGuid,                100, 100),   // clocks never floored
+            (ProcThrottleMinClass1Guid,          100, 100),
+            (CpParkedPerfStateGuid,              0,   0),     // No Preference, Windows' own
+            (CpParkedPerfStateClass1Guid,        0,   0),
+            (CpBoostModeGuid,                    BoostAggressive, BoostAggressive),
+            (CpEppPolicyGuid,                    0,   0),     // all performance
+            (CpDecreasePolicyGuid,               DecreaseIdeal, DecreaseIdeal),
+            (CpDecreaseTimeGuid,                 HighPerformanceDecreaseTime, HighPerformanceDecreaseTime),
+            (CpIdleScalingGuid,                  IdleScalingOff, IdleScalingOff),
+            // Nothing parks here (min cores 100%), but should anything ever park, it wakes as fast as
+            // it can: listed so a plan another tool slowed gets put right.
+            (CpIncreasePolicyGuid,               IncreaseAllPossible, IncreaseAllPossible),
+            (CpIncreaseTimeGuid,                 IncreaseTimeFastest, IncreaseTimeFastest),
+            (CpOverUtilizationGuid,              OverUtilizationEarly, OverUtilizationEarly),   // Windows' own on High Performance
+        };
+
+        // Hybrid only, as for efficiency: Automatic is Windows' own, and lets short background
+        // threads keep using the efficient cores instead of interrupting a game on the P-cores.
+        if (IsHybridCpu())
+            settings.Add((CpShortThreadPolicyGuid, ShortThreadAutomatic, ShortThreadAutomatic));
+
+        return settings.ToArray();
+    }
+
+    private const int BoostAggressive             = 2;    // Windows' own on High Performance
+    private const int HighPerformanceDecreaseTime = 20;   // ditto
+    private const int IdleScalingOff              = 0;    // ditto
+    private const int ShortThreadAutomatic        = 5;    // ditto
+
+    /// <summary>
+    /// What Core Efficiency writes into a plan: High Performance and Ultimate Performance get their
+    /// best performance (<see cref="PerformancePlanSettings"/>), every other plan gets efficiency.
+    /// </summary>
+    internal static (string Guid, int Ac, int Dc)[] SettingsFor(string? schemeGuid) =>
+        PowerPlanService.IsPerformanceScheme(schemeGuid) ? PerformancePlanSettings() : ParkingSettings(floorPercent: 0);
+
+    /// <summary>
+    /// The settings only Core Efficiency sets this way (energy preference 25/58, or 50/70 from an
+    /// older version, and efficient aggressive boost): a plan holding both, on AC and DC, carries
+    /// its values.
+    /// </summary>
+    private static readonly string[] CoreEfficiencyMarkers = { CpEppPolicyGuid, CpBoostModeGuid };
+
+    /// <summary>
+    /// Values an older version of Core Efficiency wrote where this one writes something else. A
+    /// plan that hasn't been active since an update still holds them, and off must know they're
+    /// Core Efficiency's, not your own choice, or it would leave them. Add a line whenever a
+    /// value in <see cref="ParkingSettings"/> changes.
+    /// </summary>
+    private static readonly (string Guid, int Ac, int Dc)[] EarlierValues =
+    {
+        (CpEppPolicyGuid, 50, 70),   // energy preference before 0.7.401
     };
 
     private const string PowerSchemesRoot =
@@ -366,28 +477,16 @@ public class CoreParkingService
     /// <summary>
     /// Returns true when the SystemaCoreParking scheduled task exists, which is the
     /// definitive indicator that Systema is actively enforcing core parking.
+    /// Asked through the Task Scheduler API (the library the watchdog and startup list use): the
+    /// System tweaks page asks every second while it's open, and each answer used to start
+    /// schtasks.exe.
     /// </summary>
     public bool IsCoreParkingEnforced()
     {
         try
         {
-            var psi = new ProcessStartInfo
-            {
-                FileName        = "schtasks.exe",
-                Arguments       = $"/Query /TN \"{TaskName}\"",
-                UseShellExecute = false,
-                CreateNoWindow  = true
-                // No output redirection — we only need the exit code.
-                // Redirecting stdout/stderr without reading them fills the pipe buffers,
-                // which blocks the child process so WaitForExit times out, then
-                // accessing ExitCode on the still-running process throws InvalidOperationException.
-            };
-
-            using var proc = Process.Start(psi);
-            if (proc == null) return false;
-            proc.WaitForExit(10_000);
-            // Guard: WaitForExit can return (timeout elapsed) while the process is still alive.
-            return proc.HasExited && proc.ExitCode == 0;
+            using var ts = new Microsoft.Win32.TaskScheduler.TaskService();
+            return ts.GetTask(TaskName) != null;
         }
         catch (Exception ex)
         {
@@ -412,6 +511,7 @@ public class CoreParkingService
     {
         try
         {
+            HealPerformancePlans();   // High Performance / Ultimate back at full speed, active or not
             int applied = ApplyCoreParking(minCoresPercent: 0);
             TweakResult taskResult = CreateScheduledTask();
 
@@ -437,40 +537,26 @@ public class CoreParkingService
     });
 
     /// <summary>
-    /// Disables core parking enforcement — restores Windows default behaviour:
-    ///   - Deletes Systema's CPMINCORES registry overrides from all power schemes
-    ///     so the OS uses its own built-in core parking logic.
-    ///   - Runs <c>powercfg /setactive SCHEME_CURRENT</c> to apply immediately.
-    ///   - Deletes the SystemaCoreParking scheduled task.
+    /// Turns Core Efficiency off: puts back every plan it changed, not just the active one
+    /// (<see cref="PutBackPlans"/>, Core/CoreEfficiencyOffRules.cs), and deletes the
+    /// SystemaCoreParking scheduled task. High Performance and Ultimate stay at full speed.
     /// </summary>
     public Task<TweakResult> DisableForcedCoreParking() => Task.Run(() =>
     {
         try
         {
-            // Best effort: the registry deletes are refused on this OS, but they are harmless and
-            // would be the cleanest route if a future Windows ever permits them.
-            int cleaned = RemoveCoreParkingOverrides();
-
-            // The route that actually works. powercfg holds the privilege direct registry writes
-            // do not, so every setting is written back to its Windows default explicitly.
-            RestoreDefaultsViaPowercfg();
-
-            // ...then put min cores back at 5, deliberately NOT the Windows default. Balanced
-            // ships AC=100, and 100 means nothing is ever parked while plugged in. 5 leaves
-            // light parking in place instead of switching parking off altogether.
-            //
-            // Class 0 ONLY. On a hybrid chip class 1 is the P-cores, whose Windows default is
-            // already 0 (park freely). Writing 5 there would RAISE the floor above stock and make
-            // P-cores park less after a disable than they would on a clean machine, which is the
-            // opposite of restoring. Class 1 goes through the normal default restore instead.
-            SetMinCoresEverywhere(MinCoresWhenDisabled);
-
-            // Also reset the active scheme via powercfg to apply immediately
-            RunPowercfg("/setactive SCHEME_CURRENT");
-
+            int plans = PutBackPlans();
             DeleteScheduledTask();
 
-            string msg = $"Core parking enforcement removed across {cleaned} scheme(s). Min cores back to {MinCoresWhenDisabled}%, everything else back to Windows defaults. Startup task removed.";
+            // It used to count the refused registry deletes, so it said "removed across 0" plans
+            // after every successful turn-off.
+            string msg = plans switch
+            {
+                0 => "Core efficiency off. No power plan needed putting back. Startup task removed.",
+                1 => "Core efficiency off. 1 power plan put back. Startup task removed.",
+                _ => $"Core efficiency off. {plans} power plans put back. Startup task removed.",
+            };
+            _log.Info("CoreParkingService", msg);
             return TweakResult.Ok(msg);
         }
         catch (Exception ex)
@@ -479,6 +565,125 @@ public class CoreParkingService
             return TweakResult.FromException(ex);
         }
     });
+
+    // ── Turning off: every plan, by the rules ─────────────────────────────────
+    //
+    // The watch writes Core Efficiency's values into whichever plan becomes active, so by the time
+    // it's turned off they can be in Balanced, Power Saver (Max life picks it) and a PC maker's plan.
+    // Each plan on the PC goes through CoreEfficiencyOffRules.DecidePlan, and each value of a plan
+    // being put back through DecideSetting. powercfg addresses a plan by GUID, active or not.
+
+    /// <summary>
+    /// Puts back every plan Core Efficiency changed: its own values where they were kept, otherwise
+    /// Windows' default (class-0 min cores 5). Plans it never touched, and High Performance and
+    /// Ultimate, are left alone. Returns how many plans were put back.
+    /// </summary>
+    private static int PutBackPlans()
+    {
+        var settings  = new SettingsService();
+        var kept      = PlanOriginals.Parse(settings.CoreEfficiencyOriginals);
+        var values    = ParkingSettings(floorPercent: 0);   // what Core Efficiency writes into a plan
+        string active = ActiveSchemeGuid();
+        int plansPutBack = 0;
+
+        foreach (string plan in PlansOnThisPc())
+        {
+            kept.TryGetValue(plan, out var recorded);
+            var decision = CoreEfficiencyOffRules.DecidePlan(new PlanOffFacts(
+                IsPerformancePlan:       PowerPlanService.IsPerformanceScheme(plan),
+                HasRecordedValues:       recorded != null,
+                HasCoreEfficiencyValues: new Lazy<bool>(() => CoreEfficiencyOffRules.HasCoreEfficiencyValues(
+                    values, CoreEfficiencyMarkers, (guid, ac) => ReadSchemeValue(plan, guid, ac), EarlierValues))));
+            if (decision.Action != PlanOffAction.PutBack) continue;
+
+            int writes = 0;
+            foreach (var (guid, ac, dc) in values)
+            {
+                int?[]? before = null;
+                recorded?.TryGetValue(guid, out before);
+                writes += PutBackValue(plan, guid, ac: true,  coreEfficiencyValue: ac, recorded: before?[0]);
+                writes += PutBackValue(plan, guid, ac: false, coreEfficiencyValue: dc, recorded: before?[1]);
+            }
+            if (writes == 0) continue;
+
+            plansPutBack++;
+            if (string.Equals(plan, active, StringComparison.OrdinalIgnoreCase))
+                RunPowercfg("/setactive SCHEME_CURRENT");   // live now, not at the next switch
+            _log.Info("CoreParkingService", $"Core efficiency off: plan {plan} put back ({decision.Rule}), {writes} value(s).");
+        }
+
+        settings.CoreEfficiencyOriginals = "";   // every kept plan has been through the rules
+        return plansPutBack;
+    }
+
+    /// <summary>One value (AC or DC) of one plan, by the setting rules. Returns 1 when it wrote.</summary>
+    private static int PutBackValue(string plan, string guid, bool ac, int coreEfficiencyValue, int? recorded)
+    {
+        int? live = ReadSchemeValue(plan, guid, ac);
+        var d = CoreEfficiencyOffRules.DecideSetting(new SettingOffFacts(
+            Live:                live,
+            CoreEfficiencyValue: coreEfficiencyValue,
+            Recorded:            recorded,
+            // Class 0 ONLY. On a hybrid chip class 1 is the P-cores, whose Windows default is
+            // already 0 (park freely). Writing 5 there would RAISE the floor above stock and make
+            // P-cores park less after a disable than on a clean machine. Class 1 goes back to its
+            // own value or Windows' default like every other setting.
+            OffValue:            guid == CpMinCoresGuid ? MinCoresWhenDisabled : (int?)null,
+            WindowsDefault:      WindowsDefault(guid, plan, ac) ?? WindowsDefault(guid, BalancedSchemeGuid, ac),
+            // An older version's value (EarlierValues) is still Core Efficiency's, not a choice of yours.
+            LiveIsAnOlderValue:  live is int l && EarlierValues.Any(e =>
+                                     string.Equals(e.Guid, guid, StringComparison.OrdinalIgnoreCase) && (ac ? e.Ac : e.Dc) == l)));
+        if (d.Write is not int value || value == live) return 0;
+
+        RunPowercfg(ac
+            ? $"/setacvalueindex {plan} {ProcessorPowerSubGroupGuid} {guid} {value}"
+            : $"/setdcvalueindex {plan} {ProcessorPowerSubGroupGuid} {guid} {value}");
+        return 1;
+    }
+
+    /// <summary>Every power plan on the PC, by GUID. The key is readable even though it isn't writable.</summary>
+    private static List<string> PlansOnThisPc()
+    {
+        try
+        {
+            using var schemes = Registry.LocalMachine.OpenSubKey(PowerSchemesRoot, writable: false);
+            return schemes?.GetSubKeyNames().Where(name => Guid.TryParse(name, out _)).ToList() ?? new List<string>();
+        }
+        catch { return new List<string>(); }
+    }
+
+    /// <summary>
+    /// Keeps a plan's own values before Core Efficiency first writes to it (first record wins, per
+    /// setting), so turning it off can put them back. A setting added to the table later (the
+    /// three waking settings in 0.7.400) is kept the first time it's about to be written, from the
+    /// plan's own value, since Core Efficiency never touched it before. Not from the SYSTEM boot
+    /// task: its settings would land in SYSTEM's profile, not the user's.
+    /// </summary>
+    private static void KeepPlanValues(string plan, (string Guid, int Ac, int Dc)[] values)
+    {
+        try
+        {
+            if (System.Security.Principal.WindowsIdentity.GetCurrent().IsSystem) return;
+            var settings = new SettingsService();
+            var kept = PlanOriginals.Parse(settings.CoreEfficiencyOriginals);
+            Func<string, bool, int?> read = (guid, ac) => ReadSchemeValue(plan, guid, ac);
+            if (kept.TryGetValue(plan, out var had))
+            {
+                var notYetKept = values.Where(v => !had.ContainsKey(v.Guid)).ToArray();
+                if (notYetKept.Length == 0) return;
+                foreach (var (guid, pair) in PlanOriginals.Capture(notYetKept, read, EarlierValues)) had[guid] = pair;
+            }
+            else
+            {
+                kept[plan] = PlanOriginals.Capture(values, read, EarlierValues);
+            }
+            settings.CoreEfficiencyOriginals = PlanOriginals.Format(kept);
+        }
+        catch (Exception ex)
+        {
+            _log.Warn("CoreParkingService", $"Could not keep plan {plan}'s own values: {ex.Message}");
+        }
+    }
 
     /// <summary>
     /// Re-applies the core-parking values to the live power scheme without
@@ -557,10 +762,12 @@ public class CoreParkingService
             // A missing value (null) is deliberately NOT drift. A setting that cannot be written
             // on this hardware would never read back, and re-applying every 15 seconds forever is
             // worse than leaving it alone. A plan switch is caught by the GUID check regardless.
+            // The values this plan should hold: full speed on High Performance and Ultimate (so a
+            // tool that slows those down gets put right too), efficiency on every other plan.
             string? drifted = null;
             if (!planSwitched)
             {
-                foreach (var (guid, ac, dc) in ParkingSettings(floorPercent: 0))
+                foreach (var (guid, ac, dc) in SettingsFor(now))
                 {
                     int? liveAc = ReadActiveSchemeValue(guid, ac: true);
                     if (liveAc.HasValue && liveAc.Value != ac)
@@ -581,9 +788,12 @@ public class CoreParkingService
             if (!planSwitched && drifted == null) return;
 
             _lastSeenScheme = now;
+            bool performance = PowerPlanService.IsPerformanceScheme(now);
             _log.Info("CoreParkingService",
                 planSwitched
-                    ? $"Power plan changed ({reason}), re-applying parking to the new plan."
+                    ? (performance
+                        ? $"Power plan changed ({reason}) to High Performance or Ultimate: keeping it at full speed."
+                        : $"Power plan changed ({reason}), re-applying parking to the new plan.")
                     : $"Parking value reset by something else ({reason}): {drifted}. Re-applying.");
             ApplyCoreParking(minCoresPercent: 0);
         }
@@ -591,15 +801,60 @@ public class CoreParkingService
     }
 
     /// <summary>Reads one setting's current value from the active plan, or null if unset.</summary>
-    private static int? ReadActiveSchemeValue(string settingGuid, bool ac)
+    private static int? ReadActiveSchemeValue(string settingGuid, bool ac) =>
+        ReadSchemeValue(ActiveSchemeGuid(), settingGuid, ac);
+
+    /// <summary>Reads one setting's value from one plan, or null if the plan doesn't set it.</summary>
+    private static int? ReadSchemeValue(string schemeGuid, string settingGuid, bool ac)
     {
         try
         {
-            string path = $@"{PowerSchemesRoot}\{ActiveSchemeGuid()}\{ProcessorPowerSubGroupGuid}\{settingGuid}";
+            string path = $@"{PowerSchemesRoot}\{schemeGuid}\{ProcessorPowerSubGroupGuid}\{settingGuid}";
             using var key = Registry.LocalMachine.OpenSubKey(path, writable: false);
             return key?.GetValue(ac ? "ACSettingIndex" : "DCSettingIndex") as int?;
         }
         catch { return null; }
+    }
+
+    /// <summary>
+    /// Puts High Performance and Ultimate Performance at full speed by GUID, whether or not they're
+    /// the active plan: older versions wrote the efficiency values into whatever plan was active,
+    /// these two included. Reads first and writes only what differs, so once they're right this is
+    /// reads only. powercfg can address a plan by GUID, active or not.
+    /// </summary>
+    /// <returns>How many plans needed fixing.</returns>
+    private static int HealPerformancePlans()
+    {
+        int healed = 0;
+        try
+        {
+            string active = ActiveSchemeGuid();
+            foreach (string scheme in PowerPlanService.PerformanceSchemesOnThisPc())
+            {
+                int writes = 0;
+                foreach (var (guid, ac, dc) in PerformancePlanSettings())
+                {
+                    if (ReadSchemeValue(scheme, guid, ac: true) != ac)
+                    {
+                        RunPowercfg($"/setacvalueindex {scheme} {ProcessorPowerSubGroupGuid} {guid} {ac}");
+                        writes++;
+                    }
+                    if (ReadSchemeValue(scheme, guid, ac: false) != dc)
+                    {
+                        RunPowercfg($"/setdcvalueindex {scheme} {ProcessorPowerSubGroupGuid} {guid} {dc}");
+                        writes++;
+                    }
+                }
+                if (writes == 0) continue;
+
+                healed++;
+                if (string.Equals(scheme, active, StringComparison.OrdinalIgnoreCase))
+                    RunPowercfg("/setactive SCHEME_CURRENT");   // live now, not at the next switch
+                _log.Info("CoreParkingService", $"Plan {scheme} (High Performance / Ultimate) put back at full speed: {writes} value(s).");
+            }
+        }
+        catch (Exception ex) { _log.Warn("CoreParkingService", $"Full-speed fix for High Performance / Ultimate failed: {ex.Message}"); }
+        return healed;
     }
 
     /// <summary>
@@ -615,6 +870,7 @@ public class CoreParkingService
     {
         try
         {
+            HealPerformancePlans();   // reads only, once they're right
             int n = ApplyCoreParking(minCoresPercent: 0);
             _log.Info("CoreParkingService", $"Core parking re-applied on startup ({n} setting(s) on the active plan).");
         }
@@ -627,216 +883,69 @@ public class CoreParkingService
     // ── Registry helpers ──────────────────────────────────────────────────────
 
     /// <summary>
-    /// Writes every setting. Attempts the registry across all schemes (refused on current
-    /// Windows, so it bails early) and then applies to the ACTIVE plan via powercfg, which is
-    /// what actually works. Returns the number of settings written to the active plan.
+    /// Writes every setting to the ACTIVE plan via powercfg and returns how many were written.
+    /// (A registry loop across every plan used to run first. Windows refuses those writes even
+    /// elevated, so it never wrote anything; on a PC with 2,020 plans it cost about six seconds at
+    /// every start.)
     /// </summary>
     private static int ApplyCoreParking(int minCoresPercent)
     {
-        int updated = 0;
-        int skippedProtected = 0;        // TrustedInstaller-owned schemes — expected
-        int otherFailures    = 0;        // anything else — worth a single warning
-
-        try
-        {
-            using var schemesKey = Registry.LocalMachine.OpenSubKey(PowerSchemesRoot, writable: false);
-            if (schemesKey == null)
-            {
-                LoggerService.Instance.Warn("CoreParkingService",
-                    $"Power schemes root key not found: {PowerSchemesRoot}");
-                return 0;
-            }
-
-            foreach (string schemeGuid in schemesKey.GetSubKeyNames())
-            {
-                string settingPath =
-                    $@"{PowerSchemesRoot}\{schemeGuid}\{ProcessorPowerSubGroupGuid}\{CpMinCoresGuid}";
-
-                try
-                {
-                    using var settingKey = Registry.LocalMachine.CreateSubKey(settingPath, writable: true);
-                    if (settingKey == null) continue;
-
-                    settingKey.SetValue("ACSettingIndex", minCoresPercent, RegistryValueKind.DWord);
-                    settingKey.SetValue("DCSettingIndex", minCoresPercent, RegistryValueKind.DWord);
-                    updated++;
-
-                    // Same floor for the other efficiency class, the ready/latency-hint pool and the clock
-                    // floor, plus the deepest parked P-state. Min-cores alone does not park
-                    // deeply: the other knobs re-float or hold up the cores it just released,
-                    // and without the parked P-state the parked ones can still idle high.
-                    foreach (var (g, ac, dc) in ParkingSettings(minCoresPercent))
-                    {
-                        if (g == CpMinCoresGuid) continue;   // written directly above
-                        WriteSchemeValue(schemeGuid, g, ac, dc);
-                    }
-                }
-                // Hidden Windows power schemes (the long list of GUIDs under
-                // SYSTEM\…\PowerSchemes\) are owned by TrustedInstaller and can't
-                // be written even from an elevated process. Every Win11 machine
-                // has 200+ of them and the resulting log was ~350 warnings per
-                // Auto-Pilot run that drowned out actually useful messages. We
-                // count them silently and emit a single summary line at the end.
-                // PowerSchemes is not writable even elevated, so on most machines EVERY scheme is
-                // refused. Bailing on the first refusal instead of grinding through the rest
-                // matters: this box has 2020 schemes and the doomed loop cost about six seconds
-                // on every boot and app start to accomplish nothing. powercfg does the real work.
-                catch (UnauthorizedAccessException)            { skippedProtected++; if (updated == 0) break; }
-                catch (System.Security.SecurityException)      { skippedProtected++; if (updated == 0) break; }
-                catch (Exception ex)
-                {
-                    otherFailures++;
-                    if (otherFailures <= 3)
-                        LoggerService.Instance.Warn("CoreParkingService",
-                            $"Could not update scheme '{schemeGuid}': {ex.Message}");
-                }
-            }
-
-            if (skippedProtected > 0)
-                LoggerService.Instance.Info("CoreParkingService",
-                    $"Registry path refused after {skippedProtected} scheme(s), expected; powercfg applies the values.");
-            if (otherFailures > 3)
-                LoggerService.Instance.Warn("CoreParkingService",
-                    $"+{otherFailures - 3} additional scheme-write failures suppressed.");
-        }
-        catch (Exception ex)
-        {
-            LoggerService.Instance.Warn("CoreParkingService",
-                $"ApplyCoreParking enumeration failed: {ex.Message}");
-        }
-
-        // The registry loop above is refused on every scheme on current Windows, so THIS is what
-        // actually applies the values, and its count is the one worth reporting.
         int applied = ApplyViaPowercfg(minCoresPercent);
-        _ = updated;   // kept only for the refused-count logging above
-
         return applied;
     }
 
     /// <summary>
-    /// Best-effort registry cleanup across all schemes. Refused on current Windows, so it bails
-    /// on the first refusal; RestoreDefaultsViaPowercfg does the real work.
+    /// Writes min cores (AC and DC, efficiency class 0) to <paramref name="percent"/> on the ACTIVE
+    /// plan. Used by Max Life battery mode, which drives it to 0 whether or not Core Efficiency is
+    /// on, right after switching to Power Saver. (Its old name and comment said "every scheme": the
+    /// registry loop behind that was refused by Windows and never reached another plan.)
     /// </summary>
-    private static int RemoveCoreParkingOverrides()
-    {
-        int cleaned = 0, refused = 0;
-        try
-        {
-            using var schemesKey = Registry.LocalMachine.OpenSubKey(PowerSchemesRoot, writable: false);
-            if (schemesKey == null) return 0;
-
-            foreach (string schemeGuid in schemesKey.GetSubKeyNames())
-            {
-
-                try
-                {
-                    // Remove every setting apply touches. Cleaning only min-cores left the clock
-                    // floor and the latency-hint pool pinned at 0 forever after a disable.
-                    bool any = false;
-                    foreach (string guid in ParkingSettingGuids)
-                    {
-                        string path =
-                            $@"{PowerSchemesRoot}\{schemeGuid}\{ProcessorPowerSubGroupGuid}\{guid}";
-                        using var settingKey = Registry.LocalMachine.OpenSubKey(path, writable: true);
-                        if (settingKey == null) continue;
-
-                        settingKey.DeleteValue("ACSettingIndex", throwOnMissingValue: false);
-                        settingKey.DeleteValue("DCSettingIndex", throwOnMissingValue: false);
-                        any = true;
-                    }
-                    if (any) cleaned++;
-                }
-                // PowerSchemes is not writable even elevated, so on most machines EVERY scheme is
-                // refused. Bail on the first refusal rather than grinding through the rest: this
-                // box has 2020 schemes and produced 2020 identical warnings per disable, burying
-                // everything else in the log. RestoreDefaultsViaPowercfg does the real work.
-                catch (UnauthorizedAccessException)       { refused++; if (cleaned == 0) break; }
-                catch (System.Security.SecurityException) { refused++; if (cleaned == 0) break; }
-                catch (Exception ex)
-                {
-                    LoggerService.Instance.Warn("CoreParkingService",
-                        $"Could not clean scheme '{schemeGuid}': {ex.Message}");
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            LoggerService.Instance.Warn("CoreParkingService",
-                $"RemoveCoreParkingOverrides enumeration failed: {ex.Message}");
-        }
-
-        if (refused > 0)
-        {
-            LoggerService.Instance.Info("CoreParkingService",
-                $"Registry cleanup refused after {refused} scheme(s), expected; powercfg restores the defaults.");
-        }
-        return cleaned;
-    }
-
-    /// <summary>
-    /// Calls powercfg to apply the setting to the active scheme immediately.
-    /// </summary>
-    /// <summary>Writes one AC/DC power-setting pair into one scheme. Silent on the protected
-    /// schemes Win11 ships by the hundred; the caller already reports those in aggregate.</summary>
-
-    /// <summary>
-    /// Writes min cores (AC and DC, both efficiency classes) to <paramref name="percent"/> across
-    /// every writable scheme AND the active one. Used by the OFF path, and by Max Life battery mode,
-    /// which drives it to 0 independently of whether Core Efficiency is switched on.
-    /// </summary>
-    public static void SetMinCoresEverywhere(int percent)
+    public static void SetMinCoresOnActivePlan(int percent)
     {
         try
         {
-            using var schemesKey = Registry.LocalMachine.OpenSubKey(PowerSchemesRoot, writable: false);
-            if (schemesKey != null)
+            // Never on High Performance or Ultimate. Max life picked while plugged in with
+            // Performance Mode on used to park every core of the High Performance plan; on
+            // battery it switches to Power Saver first, which is the plan this is meant for.
+            if (PowerPlanService.IsPerformanceScheme(ActiveSchemeGuid()))
             {
-                foreach (string schemeGuid in schemesKey.GetSubKeyNames())
-                {
-                    WriteSchemeValue(schemeGuid, CpMinCoresGuid, percent, percent);
-                }
+                LoggerService.Instance.Info("CoreParkingService", $"Min cores {percent}% not applied: High Performance / Ultimate is active and stays at full speed.");
+                return;
             }
 
-            // The active plan explicitly, so it takes effect without waiting for a scheme switch.
-            foreach (string guid in new[] { CpMinCoresGuid })
-            {
-                RunPowercfg($"/setacvalueindex SCHEME_CURRENT {ProcessorPowerSubGroupGuid} {guid} {percent}");
-                RunPowercfg($"/setdcvalueindex SCHEME_CURRENT {ProcessorPowerSubGroupGuid} {guid} {percent}");
-            }
+            RunPowercfg($"/setacvalueindex SCHEME_CURRENT {ProcessorPowerSubGroupGuid} {CpMinCoresGuid} {percent}");
+            RunPowercfg($"/setdcvalueindex SCHEME_CURRENT {ProcessorPowerSubGroupGuid} {CpMinCoresGuid} {percent}");
             RunPowercfg("/setactive SCHEME_CURRENT");
 
-            LoggerService.Instance.Info("CoreParkingService", $"Min cores set to {percent}% (AC and DC) on the active plan and all schemes.");
+            LoggerService.Instance.Info("CoreParkingService", $"Min cores set to {percent}% (AC and DC) on the active plan.");
         }
         catch (Exception ex)
         {
-            LoggerService.Instance.Warn("CoreParkingService", $"SetMinCoresEverywhere({percent}) failed: {ex.Message}");
+            LoggerService.Instance.Warn("CoreParkingService", $"SetMinCoresOnActivePlan({percent}) failed: {ex.Message}");
         }
-    }
-    /// schemes Win11 ships by the hundred; the caller already reports those in aggregate.</summary>
-    private static void WriteSchemeValue(string schemeGuid, string settingGuid, int ac, int dc)
-    {
-        try
-        {
-            string path = "{PowerSchemesRoot}{schemeGuid}{ProcessorPowerSubGroupGuid}{settingGuid}";
-            using var key = Registry.LocalMachine.CreateSubKey(path, writable: true);
-            if (key == null) return;
-            key.SetValue("ACSettingIndex", ac, RegistryValueKind.DWord);
-            key.SetValue("DCSettingIndex", dc, RegistryValueKind.DWord);
-        }
-        catch { /* protected scheme, or setting absent on this CPU */ }
     }
 
     /// <summary>Writes every setting to the ACTIVE plan and returns how many were written.
-    /// This is the count that matters: the registry loop above is refused on every scheme, so
-    /// reporting ITS total told the user "enforced on 0 power scheme(s)" after a success.</summary>
+    /// This is the count that matters: a refused registry loop used to be counted instead, which
+    /// told the user "enforced on 0 power scheme(s)" after a success.</summary>
     private static int ApplyViaPowercfg(int minCoresPercent)
     {
         int written = 0;
         try
         {
+            // High Performance and Ultimate get their best performance, never the efficiency set.
+            string active = ActiveSchemeGuid();
+            bool performance = PowerPlanService.IsPerformanceScheme(active);
+            var values = performance
+                ? PerformancePlanSettings()
+                : ParkingSettings(minCoresPercent);
+
+            // Before the first write to this plan, keep its own values so off can put them back.
+            if (!performance) KeepPlanValues(active, values);
+
             // Addressed by GUID, not alias: only CPMINCORES has a powercfg alias. The per-class
             // floor, the latency-hint pool, the clock floor and the parked P-state have none.
-            foreach (var (guid, ac, dc) in ParkingSettings(minCoresPercent))
+            foreach (var (guid, ac, dc) in values)
             {
                 RunPowercfg($"/setacvalueindex SCHEME_CURRENT {ProcessorPowerSubGroupGuid} {guid} {ac}");
                 RunPowercfg($"/setdcvalueindex SCHEME_CURRENT {ProcessorPowerSubGroupGuid} {guid} {dc}");
@@ -883,48 +992,6 @@ public class CoreParkingService
             return k?.GetValue(ac ? "ACSettingIndex" : "DCSettingIndex") as int?;
         }
         catch { return null; }
-    }
-
-    /// <summary>
-    /// Puts every setting back to Windows' own default THROUGH POWERCFG.
-    ///
-    /// Deleting the registry override is the obvious way to restore a default, and it is what this
-    /// used to do, but writes to PowerSchemes are refused even from an elevated process: the live
-    /// log showed "Requested registry access is not allowed" on all 2020 schemes. So the deletes
-    /// silently failed and the clock floor and parked P-state stayed pinned after a disable.
-    /// powercfg holds the privilege we do not, so we look the default up and write it back.
-    ///
-    /// Min cores is excluded: the caller sets it to MinCoresWhenDisabled instead, which is a
-    /// deliberate 5% rather than Windows' AC=100 (100 means nothing ever parks on AC).
-    /// </summary>
-    private static void RestoreDefaultsViaPowercfg()
-    {
-        string active = ActiveSchemeGuid();
-        int restored = 0, unknown = 0;
-
-        foreach (var (guid, _, _) in ParkingSettings(0))
-        {
-            // Class 0 min cores is handled by the caller (set to 5, not the Windows default).
-            // Class 1 is NOT: its default is already 0 on hybrid, so restoring it properly is
-            // both correct and better than the 5 the caller uses for class 0.
-            if (guid == CpMinCoresGuid) continue;
-
-            int? ac = WindowsDefault(guid, active, ac: true)  ?? WindowsDefault(guid, BalancedSchemeGuid, ac: true);
-            int? dc = WindowsDefault(guid, active, ac: false) ?? WindowsDefault(guid, BalancedSchemeGuid, ac: false);
-
-            // No documented default means Systema should not invent one. Leaving the value alone
-            // is safer than guessing, and is logged so it is visible rather than silent.
-            if (ac == null && dc == null) { unknown++; continue; }
-
-            if (ac != null) RunPowercfg($"/setacvalueindex SCHEME_CURRENT {ProcessorPowerSubGroupGuid} {guid} {ac}");
-            if (dc != null) RunPowercfg($"/setdcvalueindex SCHEME_CURRENT {ProcessorPowerSubGroupGuid} {guid} {dc}");
-            restored++;
-        }
-
-        RunPowercfg("/setactive SCHEME_CURRENT");
-        LoggerService.Instance.Info("CoreParkingService",
-            $"Restored {restored} setting(s) to Windows defaults via powercfg" +
-            (unknown > 0 ? $"; {unknown} had no documented default and were left as-is." : "."));
     }
 
     private static void RunPowercfg(string args)

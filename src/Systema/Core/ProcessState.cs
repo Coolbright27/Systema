@@ -80,6 +80,13 @@ internal sealed class ProcessState
     public bool? ServiceAccountCache;
     /// <summary>Cached "is a Windows component under System32/SysWOW64" result (path is immutable).</summary>
     public bool? IsWindowsSystemBinary;
+    /// <summary>Cached "is a game or anti-cheat" result (by name or install folder; both are fixed).</summary>
+    public bool? IsGameProcess;
+    /// <summary>The executable's path once read (it can't change), for working out which app a
+    /// process belongs to. Null when it couldn't be read; <see cref="ImagePathRead"/> says whether
+    /// it has been tried.</summary>
+    public string? ImagePath;
+    public bool ImagePathRead;
 
     // ── Brief-wake bookkeeping ────────────────────────────────────────────────
     /// <summary>While a napped process is mid-brief-wake it's pulled out of _throttledPids, so

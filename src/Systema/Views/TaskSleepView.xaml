@@ -53,6 +53,14 @@
                 </Setter.Value>
             </Setter>
         </Style>
+        <Style x:Key="SpeedPicker" TargetType="ComboBox" BasedOn="{StaticResource DarkComboBox}">
+            <Setter Property="MinWidth" Value="150"/>
+            <Setter Property="ItemTemplate">
+                <Setter.Value>
+                    <DataTemplate><TextBlock Text="{Binding Converter={StaticResource UnitLabel}, ConverterParameter=speed}"/></DataTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
 
         <!-- A plain group heading between rows inside an open expander (Windows' "Body Strong"),
              in place of the old small uppercase labels. -->
@@ -224,10 +232,11 @@
                             <ctl:SettingsCard.Description>
                                 <TextBlock Style="{StaticResource CardDescription}">
                                     Gives apps a temporary priority boost the moment they launch so they open faster,
-                                    then hands control back to Windows. Off by default.
+                                    then hands control back to Windows. Games are never touched, so anti-cheat has nothing
+                                    to object to. Off unless you or Auto Pilot turn it on.
                                 </TextBlock>
                             </ctl:SettingsCard.Description>
-                            <CheckBox Style="{StaticResource ToggleSwitch}"
+                            <CheckBox Style="{StaticResource AutoPilotToggle}"
                                       IsChecked="{Binding LaunchBoostEnabled, Mode=TwoWay}"/>
                         </ctl:SettingsCard>
 
@@ -335,25 +344,12 @@
                                     using, so the two work together.
                                 </TextBlock>
                             </ctl:SettingsCard.Description>
-                            <CheckBox Style="{StaticResource ToggleSwitch}"
+                            <CheckBox Style="{StaticResource AutoPilotToggle}"
                                       IsChecked="{Binding ForegroundBoostEnabled, Mode=TwoWay}"/>
                         </ctl:SettingsCard>
 
-                        <!-- Instant App Focus -->
-                        <ctl:SettingsCard Header="Instant app focus" Style="{StaticResource ExpanderItem}" RecommendKey="InstantAppFocus"
-                                          Badge="Safe" BadgeBrush="{DynamicResource TextSecondaryBrush}">
-                            <ctl:SettingsCard.Description>
-                                <TextBlock Style="{StaticResource CardDescription}">
-                                    Removes Windows' delay before a launching or clicked app jumps to the front, so
-                                    apps come to focus immediately instead of flashing in the taskbar.
-                                    <LineBreak/><Run FontWeight="SemiBold">With the Systema Engine:</Run> when the
-                                    engine wakes a napped app, this lets it snap to the front instantly instead of feeling
-                                    sluggish for a moment.
-                                </TextBlock>
-                            </ctl:SettingsCard.Description>
-                            <CheckBox Style="{StaticResource ToggleSwitch}"
-                                      IsChecked="{Binding InstantAppFocusEnabled, Mode=TwoWay}"/>
-                        </ctl:SettingsCard>
+                        <!-- "Instant app focus" was retired in 0.7.393: it did nothing for launches on
+                             Windows 11 and let any app steal focus (SystemStabilityService.RetireDeadTweaks). -->
 
                         <!-- Instant Startup Apps -->
                         <ctl:SettingsCard Header="Instant startup apps" Style="{StaticResource ExpanderItem}" RecommendKey="InstantStartupApps"
@@ -378,17 +374,21 @@
                             <ctl:SettingsCard.Description>
                                 <StackPanel>
                                     <TextBlock Style="{StaticResource CardDescription}">
-                                        Sets the MMCSS SystemResponsiveness reserve to 0, handing the CPU quanta Windows normally
-                                        holds back for background work to multimedia and foreground apps. You get steadier frame pacing
-                                        under load. OFF restores the Windows default (20).
+                                        Lowers the share of processor time Windows holds back for background work from 20% to 10%,
+                                        the least Windows allows, so games and media get the rest. You get steadier frame pacing
+                                        under load. Windows treats anything below 10 as 20, so 10 is as far as it goes. Off puts back
+                                        what you had.
                                         <LineBreak/><Run FontWeight="SemiBold">With the Systema Engine:</Run> it
                                         reinforces what the engine is already doing, with less CPU reserved for background work and more
                                         for the app in front.
                                     </TextBlock>
                                     <TextBlock Text="Requires a restart to take effect." Style="{StaticResource CardNoteWarn}"/>
+                                    <!-- What Windows is really using, asked of MMCSS (SystemStabilityService.EffectiveSystemResponsiveness). -->
+                                    <TextBlock Style="{StaticResource CardNote}" Text="{Binding MaxResponsivenessStatus, Mode=OneWay}"
+                                               Visibility="{Binding HasMaxResponsivenessStatus, Converter={StaticResource BoolToVis}}"/>
                                 </StackPanel>
                             </ctl:SettingsCard.Description>
-                            <CheckBox Style="{StaticResource ToggleSwitch}"
+                            <CheckBox Style="{StaticResource AutoPilotToggle}"
                                       IsChecked="{Binding MaxResponsivenessEnabled, Mode=TwoWay}"/>
                         </ctl:SettingsCard>
 
@@ -433,8 +433,9 @@
                             <ctl:SettingsCard.Description>
                                 <TextBlock Style="{StaticResource CardDescription}">
                                     Windows waits up to 20 seconds for an app to close when you shut down or sign out before
-                                    nudging it. This trims that wait so shutdown and restart feel immediate, and apps still get a
-                                    few seconds to save. OFF restores the Windows default.
+                                    showing which apps are still open. This trims that wait to 2 seconds so shutdown and restart feel
+                                    immediate. Apps aren't force-closed: one that still needs you, like an app asking to save, shows
+                                    up on Windows' own shutdown screen. OFF puts back what you had.
                                     <LineBreak/><Run FontWeight="SemiBold">With the Systema Engine:</Run> less waiting
                                     when you close things, matching the engine's snappy feel.
                                 </TextBlock>
@@ -461,39 +462,26 @@
                                       IsChecked="{Binding KeepKernelInRamEnabled, Mode=TwoWay}"/>
                         </ctl:SettingsCard>
 
-                        <!-- Faster Shutdown: AutoEndTasks + HungAppTimeout reinforcement. -->
+                        <!-- Faster Shutdown: HungAppTimeout 4000 ms only. AutoEndTasks is never set (it force-closed
+                             apps asking to save); the one older versions left is put back. -->
                         <ctl:SettingsCard Header="Faster shutdown" Style="{StaticResource ExpanderItem}" RecommendKey="FasterShutdown"
                                           Badge="Safe" BadgeBrush="{DynamicResource TextSecondaryBrush}">
                             <ctl:SettingsCard.Description>
                                 <TextBlock Style="{StaticResource CardDescription}">
-                                    Closes frozen apps automatically when you shut down or sign out (AutoEndTasks), instead of the
-                                    "this app is preventing shutdown" prompt. Reinforced by shortening how long Windows waits before
-                                    deciding an app is hung (HungAppTimeout → 1000 ms) so a slow app like Discord is force-closed
-                                    before the prompt appears. Pairs with Fast App Close (2 s). OFF restores the Windows defaults.
+                                    Windows treats an app as frozen after 5 seconds without a response. This makes it 4, so a frozen
+                                    app holds up shutdown and sign-out a little less. Nothing is force-closed: an app with unsaved work
+                                    still gets to ask you to save. OFF puts back what you had.
                                     <LineBreak/><Run FontWeight="SemiBold">With the Systema Engine:</Run> shutdown and
-                                    restart feel immediate, with no stuck-app prompts.
+                                    restart wait less on frozen apps.
                                 </TextBlock>
                             </ctl:SettingsCard.Description>
                             <CheckBox Style="{StaticResource ToggleSwitch}"
                                       IsChecked="{Binding FasterShutdownEnabled, Mode=TwoWay}"/>
                         </ctl:SettingsCard>
 
-                        <!-- Input Hook Timeout: LowLevelHooksTimeout, enforced in the .DEFAULT hive too. -->
-                        <ctl:SettingsCard Header="Input hook timeout" Style="{StaticResource ExpanderItem}" RecommendKey="InputHookTimeout"
-                                          Badge="Safe" BadgeBrush="{DynamicResource TextSecondaryBrush}">
-                            <ctl:SettingsCard.Description>
-                                <TextBlock Style="{StaticResource CardDescription}">
-                                    When a misbehaving app installs a keyboard/mouse hook and stalls, Windows freezes your input
-                                    until it gives up (LowLevelHooksTimeout, ~5000 ms). This trims it to 1000 ms so input recovers
-                                    in a second instead of five. To enforce it everywhere it also writes the same value to the
-                                    system's .DEFAULT profile (used at the logon screen). It's safe and reversible. OFF restores the default.
-                                    <LineBreak/><Run FontWeight="SemiBold">With the Systema Engine:</Run> the mouse and
-                                    keyboard stay responsive even when an app misbehaves.
-                                </TextBlock>
-                            </ctl:SettingsCard.Description>
-                            <CheckBox Style="{StaticResource ToggleSwitch}"
-                                      IsChecked="{Binding InputHookTimeoutEnabled, Mode=TwoWay}"/>
-                        </ctl:SettingsCard>
+                        <!-- "Input hook timeout" was retired in 0.7.393: since Windows 10 1709 Windows caps
+                             LowLevelHooksTimeout at 1000 ms itself, so the 1000 it wrote changed nothing
+                             (SystemStabilityService.RetireDeadTweaks). -->
 
                         <!-- Faster Service Shutdown: WaitToKillServiceTimeout trim (service counterpart of Fast App Close). -->
                         <ctl:SettingsCard Header="Faster service shutdown" Style="{StaticResource ExpanderItem}" RecommendKey="ServiceShutdownFast"
@@ -502,8 +490,9 @@
                                 <TextBlock Style="{StaticResource CardDescription}">
                                     On shutdown or restart Windows waits up to 5 seconds for each background service to stop before
                                     forcing it (WaitToKillServiceTimeout). This trims that to 2 seconds so reboots and shutdowns finish
-                                    noticeably quicker, while still giving services a couple of seconds to flush. The service counterpart
-                                    of Fast App Close. OFF restores the Windows default.
+                                    noticeably quicker, while still giving services a couple of seconds to flush. If software you've
+                                    installed, like a database or a virtual machine host, has made the wait longer, it's left alone.
+                                    OFF puts back what you had.
                                     <LineBreak/><Run FontWeight="SemiBold">With the Systema Engine:</Run> quicker, cleaner
                                     shutdowns and restarts.
                                 </TextBlock>
@@ -530,16 +519,16 @@
                                       IsChecked="{Binding FastStartupOffEnabled, Mode=TwoWay}"/>
                         </ctl:SettingsCard>
 
-                        <!-- Disable background Store/UWP apps: BackgroundAccessApplications\GlobalUserDisabled. -->
+                        <!-- Disable background Store/UWP apps: BackgroundAccessApplications\GlobalUserDisabled.
+                             Off by default and not Recommended since 0.7.378 (Core/BackgroundAppsRules.cs). -->
                         <ctl:SettingsCard Header="Disable background Store apps" Style="{StaticResource ExpanderItem}" RecommendKey="BackgroundAppsOff"
                                           Badge="Safe" BadgeBrush="{DynamicResource TextSecondaryBrush}">
                             <ctl:SettingsCard.Description>
                                 <TextBlock Style="{StaticResource CardDescription}">
-                                    Stops packaged Store and UWP apps (Xbox, Phone Link, Mail, Weather, etc.) from running tasks in the
-                                    background at all. It's a preventive complement to the engine, which only quiets apps once they're already
-                                    running. Windows 11 hid the global switch for this, so this is the clean way to control it. Trade-off:
-                                    those apps won't update live tiles or push background notifications until you open them. OFF restores
-                                    the Windows default.
+                                    Stops Store apps like Phone Link, Mail and Calendar, Xbox and Weather from running in the background,
+                                    so they use nothing until you open them. The catch: while they're closed they don't sync or show
+                                    notifications, and Windows 11 has no setting that shows why. Off unless you turn it on, and turning
+                                    it off puts back what Windows had before.
                                     <LineBreak/><Run FontWeight="SemiBold">With the Systema Engine:</Run> less background churn,
                                     snappier foreground.
                                 </TextBlock>
@@ -879,7 +868,8 @@
                  engine's real one (NapTriggers.cs / TaskSleepSettings): minimized and tray apps nap
                  after MinimizeTrayGraceMs (30 s), unused apps after BackgroundNapAfterMs (3 min), idle
                  apps after IdleNapAfterMs (2 min) under IdleNapCpuThreshold (0.5%), busy apps stay
-                 awake over BusyMinimizedCpuThresholdPercent (20%). SleepRulesTests pins them. -->
+                 awake while using the internet (the amount set under Advanced timing & caps > Busy
+                 apps) or 80% of a core (Core/BusyAppRules.cs). SleepRulesTests pins them. -->
             <Border Style="{StaticResource ExpanderCard}">
                 <StackPanel>
                     <Button Command="{Binding ToggleSleepRulesSectionCommand}" Style="{StaticResource ExpanderButton}">
@@ -925,13 +915,13 @@
                         </ctl:SettingsCard>
 
                         <ctl:SettingsCard Header="Sleep unused apps" Style="{StaticResource ExpanderItem}"
-                                          Description="Anything you haven't used for 3 minutes and can't see on screen goes to sleep, even with its window still open. It wakes the moment you go back to it. This catches the most.">
+                                          Description="An app you haven't used for 3 minutes and can't see on screen goes to sleep, all of it together, even with its window still open. Time your PC spends asleep doesn't count. It wakes the moment you go back to it. This catches the most.">
                             <CheckBox IsChecked="{Binding BackgroundNapEnabled, Mode=TwoWay}"
                                       Style="{StaticResource ToggleSwitch}"/>
                         </ctl:SettingsCard>
 
                         <ctl:SettingsCard Header="Sleep idle apps" Style="{StaticResource ExpanderItem}"
-                                          Description="Background processes that have used almost no CPU (under 0.5%) for 2 minutes go to sleep, even ones without a window. They wake as soon as you use them.">
+                                          Description="An app that has used almost no CPU across all its processes (under 0.5%) for 2 minutes goes to sleep, all of it together, even one without a window. It wakes as soon as you use it.">
                             <CheckBox IsChecked="{Binding IdleNapEnabled, Mode=TwoWay}"
                                       Style="{StaticResource ToggleSwitch}"/>
                         </ctl:SettingsCard>
@@ -950,7 +940,7 @@
                         </ctl:SettingsCard>
 
                         <ctl:SettingsCard Header="Keep busy apps awake" Style="{StaticResource ExpanderItem}"
-                                          Description="A minimized, hidden or tray app whose processes together use more than 20% of your CPU stays awake, since it's probably still working on something like an export, a render or a build. It sleeps once it settles down.">
+                                          Description="A minimized, hidden or tray app that's using the internet, or 80% of a CPU core, stays awake, and wakes up if it was asleep. It's probably still busy with something like a download, a sync or an export. It goes back to sleep once it settles down. The internet use that counts is set under Advanced timing &amp; caps.">
                             <CheckBox IsChecked="{Binding SkipBusyMinimizedApps, Mode=TwoWay}"
                                       Style="{StaticResource ToggleSwitch}"/>
                         </ctl:SettingsCard>
@@ -962,7 +952,7 @@
 
                         <!-- Controls ALL nap trimming (BuildSettings: TrimWorkingSet = CompressDeepSleep). -->
                         <ctl:SettingsCard Header="Compress napped app memory" Style="{StaticResource ExpanderItem}"
-                                          Description="When an app goes to sleep, its memory is trimmed so Windows can compress it or give it to the apps you're using, and trimmed again after each brief wake. Turn this off if an app is slow to come back.">
+                                          Description="When more than 70% of your memory is in use, sleeping apps have their memory trimmed so Windows can compress it or give it to the apps you're using, and again after each brief wake. With more free than that, they keep their memory so they come back faster. Turn this off if an app is slow to come back.">
                             <CheckBox IsChecked="{Binding CompressDeepSleep, Mode=TwoWay}"
                                       Style="{StaticResource ToggleSwitch}"/>
                         </ctl:SettingsCard>
@@ -971,9 +961,9 @@
             </Border>
 
             <!-- ===== ADVANCED TIMING & CAPS ===== -->
-            <!-- Windows 11 Settings rows under plain group headings: Protection, CPU limit, Brief wakes,
-                 Minimized and hidden apps, Tray apps. Each picker says its unit in words, so there's no
-                 unit column. What each setting does is checked against the engine:
+            <!-- Windows 11 Settings rows under plain group headings: Protection, Busy apps, CPU limit,
+                 Brief wakes, Minimized and hidden apps, Tray apps. Each picker says its unit in words, so
+                 there's no unit column. What each setting does is checked against the engine:
                    • elevated processes are skipped by a PERMANENT rule (SkipRules.cs), so it's shown as
                      always on rather than a switch that did nothing;
                    • "Deep sleep after" is one threshold for minimized AND tray apps (BuildSettings);
@@ -1021,6 +1011,30 @@
                             <CheckBox IsChecked="{Binding ProcessGroupAwarenessEnabled, Mode=TwoWay}"
                                       Style="{StaticResource ToggleSwitch}"/>
                         </ctl:SettingsCard>
+
+                        <!-- ── Busy apps ── -->
+                        <!-- How "Keep busy apps awake" (Sleep rules) counts internet use. The switch and the
+                             amount are facts in Core/BusyAppRules.cs's internet rule, so they only show while
+                             that switch is on, and the amount only while internet use counts. -->
+                        <StackPanel Visibility="{Binding SkipBusyMinimizedApps, Converter={StaticResource BoolToVis}}">
+                            <Border Style="{StaticResource ExpanderGroupHeading}">
+                                <TextBlock Text="Busy apps" Style="{StaticResource HeadingSmall}"/>
+                            </Border>
+
+                            <ctl:SettingsCard Header="Internet usage wakes apps" Style="{StaticResource ExpanderItem}"
+                                              Description="A minimized, hidden or tray app that's downloading, syncing or uploading wakes up and stays awake until it settles down, so it keeps its full speed. When this is off, only CPU use counts as busy.">
+                                <CheckBox IsChecked="{Binding InternetUsageWakesApps, Mode=TwoWay}"
+                                          Style="{StaticResource ToggleSwitch}"/>
+                            </ctl:SettingsCard>
+
+                            <ctl:SettingsCard Header="Wake apps using at least" Style="{StaticResource ExpanderItem}"
+                                              Visibility="{Binding InternetUsageWakesApps, Converter={StaticResource BoolToVis}}"
+                                              Description="Downloads and uploads are added together, across all of the app's processes. On a slow connection, pick a lower amount so your downloads still wake their app.">
+                                <ComboBox Style="{StaticResource SpeedPicker}"
+                                          ItemsSource="{Binding InternetUsageWakeOptions}"
+                                          SelectedItem="{Binding InternetUsageWakeKBps, Mode=TwoWay}"/>
+                            </ctl:SettingsCard>
+                        </StackPanel>
 
                         <!-- ── CPU limit ── -->
                         <Border Style="{StaticResource ExpanderGroupHeading}">

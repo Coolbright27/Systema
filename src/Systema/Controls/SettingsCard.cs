@@ -64,6 +64,18 @@ public class SettingsCard : HeaderedContentControl
     public static readonly DependencyProperty IconDataProperty = DependencyProperty.Register(
         nameof(IconData), typeof(Geometry), typeof(SettingsCard), new FrameworkPropertyMetadata(null));
 
+    private static readonly DependencyPropertyKey IsAutoPilotLockedKey = DependencyProperty.RegisterReadOnly(
+        nameof(IsAutoPilotLocked), typeof(bool), typeof(SettingsCard), new FrameworkPropertyMetadata(false));
+
+    /// <summary>
+    /// True while Auto Pilot keeps this card's setting in place, so its switch is locked
+    /// (Core/AutoPilotSwitchRules.cs, by <see cref="RecommendKey"/>). A switch shows it through the
+    /// AutoPilotToggle style in Dark.xaml.
+    /// </summary>
+    public static readonly DependencyProperty IsAutoPilotLockedProperty = IsAutoPilotLockedKey.DependencyProperty;
+
+    public bool IsAutoPilotLocked => (bool)GetValue(IsAutoPilotLockedProperty);
+
     /// <summary>Text or content under the header. Several lines are fine.</summary>
     public object? Description
     {
@@ -146,6 +158,57 @@ public class SettingsCard : HeaderedContentControl
             new System.Windows.Data.Binding($"[{key}]") { Source = source, Mode = BindingMode.OneWay });
         BindingOperations.SetBinding(card, ExtraBadgeToolTipProperty,
             new System.Windows.Data.Binding($"[{key}.Why]") { Source = source, Mode = BindingMode.OneWay });
+
+        // One of Auto Pilot's switches: keep the lock up to date while the card is on screen.
+        if (Systema.Core.AutoPilotSwitchRules.IsAutoPilotSwitch(key) && !card._watchingAutoPilot)
+        {
+            card._watchingAutoPilot = true;
+            card.Loaded   += (_, _) => card.WatchAutoPilot(true);
+            card.Unloaded += (_, _) => card.WatchAutoPilot(false);
+            if (card.IsLoaded) card.WatchAutoPilot(true);
+        }
+    }
+
+    // ── Auto Pilot lock ───────────────────────────────────────────────────────
+
+    private bool _watchingAutoPilot;
+    private bool _subscribed;
+
+    private void WatchAutoPilot(bool on)
+    {
+        if (on == _subscribed) { if (on) UpdateAutoPilotLock(); return; }
+        _subscribed = on;
+        if (on)
+        {
+            Systema.Services.SettingsService.AutoPilotModeChanged    += OnAutoPilotOrProfileChanged;
+            Systema.Core.Recommend.Instance.PropertyChanged           += OnAutoPilotOrProfileChanged;
+            UpdateAutoPilotLock();
+        }
+        else
+        {
+            Systema.Services.SettingsService.AutoPilotModeChanged    -= OnAutoPilotOrProfileChanged;
+            Systema.Core.Recommend.Instance.PropertyChanged           -= OnAutoPilotOrProfileChanged;
+        }
+    }
+
+    // Auto Pilot Mode can change off the UI thread (its run raises the event), and the PC profile
+    // arrives once at startup; either way the lock is worked out again on the card's own thread.
+    private void OnAutoPilotOrProfileChanged(object? sender, EventArgs e)
+    {
+        if (Dispatcher.CheckAccess()) UpdateAutoPilotLock();
+        else Dispatcher.BeginInvoke(new Action(UpdateAutoPilotLock));
+    }
+
+    private void UpdateAutoPilotLock()
+    {
+        bool autoPilotOn;
+        try { autoPilotOn = new Systema.Services.SettingsService().AutoPilotModeEnabled; }
+        catch { autoPilotOn = false; }   // can't tell: leave the switch usable
+
+        var decision = Systema.Core.AutoPilotSwitchRules.Decide(new Systema.Core.AutoPilotSwitchFacts(
+            AutoPilotOn:     autoPilotOn,
+            ManagedOnThisPc: Systema.Core.AutoPilotSwitchRules.Manages(RecommendKey, Systema.Core.Recommend.Instance.Profile)));
+        SetValue(IsAutoPilotLockedKey, decision.Locked);
     }
 
     private static void OnDescriptionChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)

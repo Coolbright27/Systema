@@ -98,7 +98,8 @@
                     <StackPanel>
                         <TextBlock Style="{StaticResource CardDescription}">
                             Registers a Windows Task Scheduler watchdog that checks every 5 minutes and
-                            restarts Systema automatically if it ever stops, even after a crash or accidental close.
+                            starts Systema again if it stops, for example after a crash. If you choose Exit from
+                            the tray icon, Systema stays closed until you open it again or it starts with Windows.
                         </TextBlock>
                         <!-- Status feedback -->
                         <TextBlock Text="{Binding KeepRunningStatus}">
@@ -247,20 +248,33 @@
             <ctl:SettingsCard Header="Diagnostic report" Badge="Diagnostic"
                               BadgeBrush="{DynamicResource TextSecondaryBrush}">
                 <ctl:SettingsCard.Description>
-                    <TextBlock Style="{StaticResource CardDescription}">
-                        Creates a report of recent errors and session activity that you can paste into Discord for support. Nothing is sent automatically.
-                    </TextBlock>
+                    <StackPanel>
+                        <TextBlock Style="{StaticResource CardDescription}">
+                            Creates a report of recent errors, warnings and session activity that you can paste into Discord for support. Nothing is sent automatically.
+                        </TextBlock>
+                        <!-- Greyed out with the log off (Core/LogRules.cs): there's nothing to report. -->
+                        <TextBlock Text="Turn on Keep a log below to make a report."
+                                   Style="{StaticResource CardNote}"
+                                   Visibility="{Binding IsLogOff, Converter={StaticResource GlobalBoolToVis}}"/>
+                    </StackPanel>
                 </ctl:SettingsCard.Description>
                 <Button Content="Copy diagnostic report" Padding="18,10"
                         Command="{Binding OpenDiagnosticsCommand}"
                         Style="{StaticResource PrimaryButton}"/>
             </ctl:SettingsCard>
 
+            <!-- "Keep a log": on by default. What's kept and written is Core/LogRules.cs. -->
+            <ctl:SettingsCard Header="Keep a log"
+                              Description="Systema writes what it does, and any problems, to a log on this PC so a diagnostic report can show what happened. With it off, nothing more is written and the diagnostic report is greyed out. Home's Today list keeps working.">
+                <CheckBox IsChecked="{Binding LoggingEnabled, Mode=TwoWay}"
+                          Style="{StaticResource ToggleSwitch}"/>
+            </ctl:SettingsCard>
+
             <!-- ════════════════ RESET ════════════════ -->
             <TextBlock Text="Reset" Style="{StaticResource SettingsGroupHeader}"/>
 
             <ctl:SettingsCard Header="Reset all settings"
-                              Description="Resets every Systema setting to factory defaults and restarts the app. This cannot be undone.">
+                              Description="Puts Systema's own settings back to factory defaults and restarts the app. Windows settings Systema changed stay as they are, and you can still turn each one off.">
                 <Button Content="Reset to defaults"
                         Command="{Binding ResetAllSettingsCommand}"
                         Style="{StaticResource GhostButton}"
@@ -268,7 +282,7 @@
             </ctl:SettingsCard>
 
             <!-- Version footer -->
-            <TextBlock Text="Systema v0.7.368  ·  For support visit discord.gg/yYhM7mdupH"
+            <TextBlock Text="Systema v0.7.401  ·  For support visit discord.gg/yYhM7mdupH"
                        Style="{StaticResource CaptionText}" Foreground="{DynamicResource TextSecondaryBrush}"
                        TextWrapping="Wrap" Margin="2,24,0,0"/>
         </StackPanel>

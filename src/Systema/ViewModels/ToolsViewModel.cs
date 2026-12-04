@@ -3,14 +3,14 @@
 // ════════════════════════════════════════════════════════════════════════════
 //
 // Aggregates one-shot tweak commands that don't belong to other tabs: Realtek
-// Audio Manager removal, CPU core parking toggle, DNS flush, Windows Update
+// Audio Manager removal, CPU core parking toggle, DNS switcher, Windows Update
 // insider/preview block, Fast Startup disable, NTFS last-access timestamp
 // disable, and restore point creation. Each command delegates to its service.
 //
 // RELATED FILES
 //   RealtekCleanerService.cs       — wmic silent uninstall of Realtek Audio Manager
 //   CoreParkingService.cs          — writes CPMINCORES and creates startup task
-//   DnsService.cs                  — DNS flush helper
+//   DnsService.cs                  — DNS switcher (IPv4 and IPv6, encrypted where Windows can)
 //   WindowsUpdateTweaksService.cs  — Group Policy registry blocks for insider builds
 //   SystemStabilityService.cs      — Fast Startup and NTFS last-access tweaks
 //   RestorePointService.cs         — WMI restore point creation
@@ -60,8 +60,31 @@ public partial class ToolsViewModel : ObservableObject, IAutoRefreshable, IDispo
     // ── DNS Switcher ──────────────────────────────────────────────────────────
     [ObservableProperty] private ObservableCollection<DnsProfile> _dnsProfiles = new();
     [ObservableProperty] private DnsProfile? _selectedDnsProfile;
-    [ObservableProperty] private string _currentDns = string.Empty;
+    // What's in use, per family, the way Windows Settings lists it (DnsService.GetCurrentStatus).
+    [ObservableProperty] private string _currentDnsAdapter = "Current DNS";
+    [ObservableProperty] private string _currentDnsV4 = string.Empty;
+    [ObservableProperty] private string _currentDnsV6 = string.Empty;
+    /// <summary>What the picked profile sets: both families' servers, and whether it's encrypted.</summary>
+    [ObservableProperty] private string _selectedDnsSummary = string.Empty;
     [ObservableProperty] private bool   _isDnsLoading;
+    private bool _dnsPickerMatched;
+
+    partial void OnSelectedDnsProfileChanged(DnsProfile? value) =>
+        SelectedDnsSummary = value == null ? string.Empty : DnsService.DescribeProfile(value);
+
+    private void ShowDns(DnsService.DnsStatus s)
+    {
+        CurrentDnsAdapter = s.Adapter == null ? "Current DNS" : $"Current DNS on {s.Adapter}";
+        CurrentDnsV4      = s.V4;
+        CurrentDnsV6      = s.V6;
+
+        // Once per visit: the picker starts on the profile in use. Otherwise it stays on the first,
+        // Cloudflare, the recommended one. Never later, so a refresh can't undo the user's pick.
+        if (_dnsPickerMatched) return;
+        _dnsPickerMatched = true;
+        if (s.Profile != null && DnsProfiles.FirstOrDefault(p => p.Primary == s.Profile.Primary) is { } inUse)
+            SelectedDnsProfile = inUse;
+    }
 
     // ── Realtek Cleaner ───────────────────────────────────────────────────────
     [ObservableProperty] private ObservableCollection<RealtekEntry> _realtekEntries = new();
@@ -78,14 +101,71 @@ public partial class ToolsViewModel : ObservableObject, IAutoRefreshable, IDispo
     // ── Block Preview Updates ─────────────────────────────────────────────────
     [ObservableProperty] private bool _blockPreviewUpdates;
     [ObservableProperty] private bool _isPreviewUpdatesLoading;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(HasPreviewRepairNote))] private string _previewRepairNote = string.Empty;
+    public bool HasPreviewRepairNote => PreviewRepairNote.Length > 0;
+    /// <summary>The restore point kept from before blocking (WindowsUpdateTweaksService.KeptRestorePointText).</summary>
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(HasPreviewRestorePointNote))] private string _previewRestorePointNote = string.Empty;
+    public bool HasPreviewRestorePointNote => PreviewRestorePointNote.Length > 0;
 
-    // ── Disable Suggestions / Nags (on by default, reinforced) ────────────────
+    // ── Disable Suggestions / Nags (off by default, reinforced when on) ───────
     [ObservableProperty] private bool _disableSuggestions;
     [ObservableProperty] private bool _isSuggestionsLoading;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(HasSuggestionsRepairNote))] private string _suggestionsRepairNote = string.Empty;
+    public bool HasSuggestionsRepairNote => SuggestionsRepairNote.Length > 0;
 
     // ── Disable Bing/Web Search in Start (off by default) ─────────────────────
     [ObservableProperty] private bool _disableWebSearch;
     [ObservableProperty] private bool _isWebSearchLoading;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(HasWebSearchRepairNote))] private string _webSearchRepairNote = string.Empty;
+    public bool HasWebSearchRepairNote => WebSearchRepairNote.Length > 0;
+
+    // ── Keeping those three as you chose them (Core/TweakRepairRules.cs) ──────
+    // Failed repairs per switch: how many in a row, when the last was, and why.
+    private readonly Dictionary<string, (int Attempts, DateTime LastTry, string Reason)> _repairs = new();
+
+    /// <summary>What a switch's refresh found: what's in effect, the card's note, and whether your
+    /// saved choice should follow something else turning it on.</summary>
+    private readonly record struct KeptChoice(bool Live, string Note, bool FollowOn);
+
+    /// <summary>
+    /// One switch's refresh. Core/TweakRepairRules.cs decides; a repair is read back to see whether
+    /// it held. Your saved choice is never set to off here: that's only ever your own flip.
+    /// </summary>
+    private async Task<KeptChoice> KeepChoiceAsync(string name, bool chosenOn, bool liveOn, bool busy,
+                                                   Func<Task<TweakResult>> repair, Func<bool> readLive)
+    {
+        var now = DateTime.UtcNow;
+        _repairs.TryGetValue(name, out var past);
+        bool due = past.Attempts == 0 || now - past.LastTry >= DashboardViewModel.HealRetryDelay(past.Attempts);
+        var decision = TweakRepairRules.Decide(new TweakRepairFacts(chosenOn, liveOn, busy, due));
+
+        switch (decision.Action)
+        {
+            case TweakRepairAction.Repair:
+                _log.Info("ToolsViewModel", $"{name} was changed outside Systema; putting it back ({decision.Rule})");
+                var result = await repair();
+                bool held  = result.Success && await Task.Run(readLive);
+                if (held) { _repairs.Remove(name); return new KeptChoice(true, string.Empty, false); }
+                string why = result.Success ? "it was changed back again straight away" : result.Message;
+                _repairs[name] = (past.Attempts + 1, now, why);
+                _log.Warn("ToolsViewModel", $"{name}: putting it back didn't work ({why}); trying again in {DashboardViewModel.HealRetryDelay(past.Attempts + 1)}");
+                return new KeptChoice(false, RepairNote(why), false);
+
+            case TweakRepairAction.Wait:
+                return new KeptChoice(liveOn, RepairNote(past.Reason), false);
+
+            case TweakRepairAction.FollowWindows:
+                _repairs.Remove(name);
+                return new KeptChoice(true, string.Empty, true);
+
+            default:   // nothing to do: as chosen, or the switch is being applied
+                if (!busy) _repairs.Remove(name);
+                return new KeptChoice(liveOn, string.Empty, false);
+        }
+    }
+
+    internal static string RepairNote(string why) =>
+        $"Something outside Systema changed this back, and putting it back didn't work: {why.TrimEnd('.')}. Systema will try again later.";
 
     // ── NTFS Last-Access Timestamps ───────────────────────────────────────────
     [ObservableProperty] private bool _ntfsLastAccessDisabled;
@@ -162,40 +242,27 @@ public partial class ToolsViewModel : ObservableObject, IAutoRefreshable, IDispo
         {
             bool parkingOn         = await Task.Run(() => _coreParking.IsCoreParkingEnforced());
             bool hasRealtek        = await Task.Run(() => _realtek.HasRealtekHardware());
-            string currentDns      = await Task.Run(() => _dnsService.GetCurrentDns());
+            var dnsStatus          = await Task.Run(() => _dnsService.GetCurrentStatus());
             bool savedParkingPref  = _settings.CoreParkingEnabled;
-            bool previewBlocked    = await Task.Run(() => _wuTweaks.IsPreviewUpdatesBlocked());
+            // Block preview updates, Disable suggestions & nags, Disable web search: each is put back when
+            // something outside Systema changes it (a Windows update clearing the opt-in, a feature
+            // update bringing the nags back). Core/TweakRepairRules.cs decides; a failed repair waits
+            // and says why, and never turns your saved choice off (audit #59).
+            var preview = await KeepChoiceAsync("Block preview updates",
+                _settings.BlockPreviewUpdatesEnabled, await Task.Run(() => _wuTweaks.IsPreviewUpdatesBlocked()),
+                IsPreviewUpdatesLoading, () => _wuTweaks.BlockPreviewUpdatesAsync(), () => _wuTweaks.IsPreviewUpdatesBlocked());
 
-            // Auto-heal: if the saved preference says "ON" but the UX opt-in value
-            // got cleared by Windows (or wiped by ScrubLegacyWufbPolicyKeys on app
-            // startup), silently re-write it so the user's choice is honoured again.
-            if (!previewBlocked && _settings.BlockPreviewUpdatesEnabled && !IsPreviewUpdatesLoading)
-            {
-                _log.Info("ToolsViewModel", "Preview block cleared by Windows — re-applying (auto-heal)");
-                var heal = await _wuTweaks.BlockPreviewUpdatesAsync();
-                previewBlocked = heal.Success;
-            }
+            string keptPoint = await Task.Run(WindowsUpdateTweaksService.KeptRestorePointText);
 
             bool ntfsLastAccessOff = await Task.Run(() => _stability.IsNtfsLastAccessDisabled());
 
-            // Disable Suggestions (#3): on by default. Auto-heal — if the pref is ON
-            // but Windows (or a feature update) re-enabled the nags, silently re-apply
-            // so they "never come back". This mirrors the preview-block heal above.
-            bool suggestionsOff = await Task.Run(() => _cleanup.IsConsumerContentDisabled());
-            if (!suggestionsOff && _settings.DisableSuggestionsEnabled && !IsSuggestionsLoading)
-            {
-                _log.Info("ToolsViewModel", "Suggestions re-enabled by Windows — re-applying (auto-heal)");
-                var heal = await _cleanup.DisableConsumerContentAsync();
-                suggestionsOff = heal.Success;
-            }
+            var suggestions = await KeepChoiceAsync("Disable suggestions & nags",
+                _settings.DisableSuggestionsEnabled, await Task.Run(() => _cleanup.IsConsumerContentDisabled()),
+                IsSuggestionsLoading, () => _cleanup.DisableConsumerContentAsync(), () => _cleanup.IsConsumerContentDisabled());
 
-            // Disable Web Search (#4): off by default — reflect actual state, reinforce when on.
-            bool webSearchOff = await Task.Run(() => _cleanup.IsWebSearchDisabled());
-            if (!webSearchOff && _settings.DisableWebSearchEnabled && !IsWebSearchLoading)
-            {
-                var heal = await _cleanup.DisableWebSearchAsync();
-                webSearchOff = heal.Success;
-            }
+            var webSearch = await KeepChoiceAsync("Disable web search in Start",
+                _settings.DisableWebSearchEnabled, await Task.Run(() => _cleanup.IsWebSearchDisabled()),
+                IsWebSearchLoading, () => _cleanup.DisableWebSearchAsync(), () => _cleanup.IsWebSearchDisabled());
 
             bool hasBattery        = await Task.Run(() => _stability.HasBattery());
 
@@ -229,28 +296,30 @@ public partial class ToolsViewModel : ObservableObject, IAutoRefreshable, IDispo
                 try
                 {
                     HasRealtekHardware  = hasRealtek;
-                    CurrentDns          = currentDns;
+                    ShowDns(dnsStatus);
                     HasBattery          = hasBattery;
 
                     // Core parking: reflect saved preference OR actual system state.
                     CoreParkingEnforced = savedParkingPref || parkingOn;
 
-                    // Preview updates: reflect actual registry state (source of truth).
-                    BlockPreviewUpdates = previewBlocked;
-                    // Keep persisted pref in sync with actual state
-                    if (_settings.BlockPreviewUpdatesEnabled != previewBlocked)
-                        _settings.BlockPreviewUpdatesEnabled = previewBlocked;
+                    // The three kept switches show what's really in effect, with a note while a
+                    // repair is failing. Your saved choice only follows when something else turned
+                    // one on; it's never set to off here (that's your own flip, nothing else).
+                    BlockPreviewUpdates   = preview.Live;
+                    PreviewRepairNote     = preview.Note;
+                    PreviewRestorePointNote = keptPoint;
+                    if (preview.FollowOn) _settings.BlockPreviewUpdatesEnabled = true;
 
                     // NTFS last-access: reflect actual fsutil state.
                     NtfsLastAccessDisabled = ntfsLastAccessOff;
 
-                    // Suggestions / web search: reflect actual registry state, keep prefs in sync.
-                    DisableSuggestions = suggestionsOff;
-                    if (_settings.DisableSuggestionsEnabled != suggestionsOff)
-                        _settings.DisableSuggestionsEnabled = suggestionsOff;
-                    DisableWebSearch = webSearchOff;
-                    if (_settings.DisableWebSearchEnabled != webSearchOff)
-                        _settings.DisableWebSearchEnabled = webSearchOff;
+                    DisableSuggestions    = suggestions.Live;
+                    SuggestionsRepairNote = suggestions.Note;
+                    if (suggestions.FollowOn) _settings.DisableSuggestionsEnabled = true;
+
+                    DisableWebSearch      = webSearch.Live;
+                    WebSearchRepairNote   = webSearch.Note;
+                    if (webSearch.FollowOn) _settings.DisableWebSearchEnabled = true;
 
                     // Sleep → Hibernate (battery): reflect actual powercfg state.
                     SleepToHibernateEnabled = sleepHibernateOn;
@@ -301,7 +370,7 @@ public partial class ToolsViewModel : ObservableObject, IAutoRefreshable, IDispo
         {
             var result = await _dnsService.ApplyProfileAsync(SelectedDnsProfile);
             StatusMessage = result.Message;
-            CurrentDns = await Task.Run(() => _dnsService.GetCurrentDns());
+            ShowDns(await Task.Run(() => _dnsService.GetCurrentStatus()));
         }
         catch (Exception ex)
         {
@@ -315,7 +384,7 @@ public partial class ToolsViewModel : ObservableObject, IAutoRefreshable, IDispo
     private async Task ResetDnsAsync()
     {
         IsDnsLoading = true;
-        StatusMessage = "Resetting DNS to System Default (DHCP)...";
+        StatusMessage = "Setting DNS back to automatic (DHCP) for IPv4 and IPv6...";
         try
         {
             var dhcp = DnsProfiles.FirstOrDefault(p => string.IsNullOrEmpty(p.Primary));
@@ -324,7 +393,7 @@ public partial class ToolsViewModel : ObservableObject, IAutoRefreshable, IDispo
                 SelectedDnsProfile = dhcp;
                 var result = await _dnsService.ApplyProfileAsync(dhcp);
                 StatusMessage = result.Message;
-                CurrentDns = await Task.Run(() => _dnsService.GetCurrentDns());
+                ShowDns(await Task.Run(() => _dnsService.GetCurrentStatus()));
             }
         }
         catch (Exception ex)

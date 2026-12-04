@@ -7,7 +7,14 @@
 //
 //   Systema.exe --cleanup
 //
-// Restores every setting Systema may have changed back to its Windows default.
+// Puts back every setting Systema changed: to exactly what it was before, where
+// Systema recorded that (services, scheduled tasks, audio effect chains, spatial
+// audio, vendor audio services, graphics scheduling, the Systema Engine tweaks,
+// DNS), otherwise to the Windows default. All of those records live under
+// HKCU\Software\Systema, so they are used FIRST and the key is deleted LAST;
+// before 0.7.374 the key went without anything being undone, so those changes
+// became permanent.
+//
 // Each step is individually try/catch'd — a failure in one step never prevents
 // subsequent steps from running (best-effort cleanup).
 //
@@ -31,12 +38,81 @@ public static class UninstallCleanupService
 
     public static void RunCleanup()
     {
+        // The steps block on async work (.GetAwaiter().GetResult()) from the WPF startup thread.
+        // With WPF's synchronization context in place, an awaited continuation inside them waits
+        // for that very thread, which is blocked: the uninstaller would hang. With no context,
+        // continuations run on the thread pool and every step finishes.
+        var previousContext = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(null);
+        try { RunCleanupSteps(); }
+        finally { SynchronizationContext.SetSynchronizationContext(previousContext); }
+    }
+
+    private static void RunCleanupSteps()
+    {
         Log.Info("UninstallCleanup", "=== Uninstall cleanup starting ===");
 
-        // 1. Telemetry — delete AllowTelemetry policy keys, restore feedback prefs,
-        //                re-enable DiagTrack + dmwappushservice, re-enable CEIP tasks
-        TryStep("Restore telemetry settings", () =>
-            new TelemetryService().RestoreTelemetryAsync().GetAwaiter().GetResult());
+        // 0. A boost left running (Systema force-closed or killed mid-game): the full restore the
+        //    next start would do, so Dell charging, Wi-Fi and Bluetooth come back too.
+        TryStep("End any Game Boost left running", () =>
+            new GameBoosterService(new ServiceControlService(), new SettingsService(),
+                                   new ProcessLassoService(), new BatteryPauseService())
+                .RecoverLeftoverBoostForUninstall());
+
+        var serviceControl = new ServiceControlService();
+
+        // 1. No Telemetry Pro — the full off path (policies, telemetry services, error reporting,
+        //    scheduled tasks), and only when Systema turned it on: the old step here deleted
+        //    telemetry policies across the board, including ones an organization or the user set.
+        //    Runs before step 1b, since it uses the same recorded service originals.
+        TryStep("Turn off No Telemetry Pro", () =>
+        {
+            if (new SettingsService().NoTelemetryProEnabled || serviceControl.IsNoTelemetryProEnabled())
+                serviceControl.SetNoTelemetryProAsync(false).GetAwaiter().GetResult();
+            else
+                Log.Info("UninstallCleanup", "  No Telemetry Pro was off — nothing to undo");
+        });
+
+        // 1b. Every other service Systema disabled (Service cleanup, Auto Pilot, the Services page),
+        //     back to its recorded start type.
+        TryStep("Restore services Systema disabled", () =>
+            Log.Info("UninstallCleanup", $"  {serviceControl.RestoreAllCapturedServices()} service(s) put back"));
+
+        // 1c. Audio — effect chains (their APO lists exist only in Systema's copy), vendor audio
+        //     services and startup agents, and spatial audio. Only where Systema turned them off:
+        //     the restore resets every active device, which would undo a user's own choice.
+        TryStep("Restore audio enhancements and spatial audio", () =>
+        {
+            var audio = new AudioService();
+            if (audio.GetAllEnhancementsOffIntent()) audio.SetAllEnhancementsDisabledEverywhere(false);
+            if (audio.GetSpatialOffIntent() || audio.IsSpatialAudioDisabled()) audio.SetSpatialAudioDisabled(false);
+        });
+
+        // 1d. Graphics scheduling (MMCSS Games / Playback / Capture / Window Manager) — the
+        //     recorded originals, when Systema raised them.
+        TryStep("Restore graphics scheduling", () =>
+        {
+            var gfx = new GraphicsTweaksService();
+            if (gfx.HasSavedGraphicsScheduling() || gfx.IsGraphicsSchedulingBoosted())
+                gfx.SetGraphicsSchedulingBoosted(false);
+        });
+
+        // 1e. All 13 Systema Engine tweaks, each back to what it was before Systema (or the Windows
+        //     default where no record exists). Fast Startup goes back to how it was, and
+        //     hibernation is never touched. This used to restore 4 of the 13 and force Fast
+        //     Startup and hibernation on.
+        TryStep("Restore Systema Engine tweaks", () =>
+            new SystemStabilityService().RestoreEngineTweaksAsync().GetAwaiter().GetResult());
+
+        // 1f. NVIDIA video encoding — the encoder DLLs renamed back (or a stale renamed copy
+        //     dropped, when a driver update already put a fresh one in place).
+        TryStep("Turn NVIDIA video encoding back on", () =>
+            Log.Info("UninstallCleanup", $"  {NvidiaGpuService.EnableNvenc().Message}"));
+
+        // 1g. Startup apps an older version hid in "Run-Disabled": back in the list, still off
+        //     (Windows' own switch, so they can be turned on in Task Manager or Settings).
+        TryStep("Bring back hidden startup entries", () =>
+            StartupService.MigrateLegacyDisabledEntries(force: true));
 
         // 2. Visual effects — restore all 15 animation properties to Windows defaults
         TryStep("Restore animations to Windows defaults", () =>
@@ -55,22 +131,11 @@ public static class UninstallCleanupService
             ps.SetBalancedAsync().GetAwaiter().GetResult();
         });
 
-        // 5. Fast Startup — re-enable hibernation + HiberbootEnabled=1
-        TryStep("Re-enable Fast Startup", () =>
-            new SystemStabilityService().EnableFastStartupAsync().GetAwaiter().GetResult());
+        // 5. (Fast Startup and the other engine tweaks: step 1e.)
 
         // 6. NTFS last-access timestamps — re-enable via fsutil
         TryStep("Re-enable NTFS last-access timestamps", () =>
             new SystemStabilityService().EnableNtfsLastAccessAsync().GetAwaiter().GetResult());
-
-        // 6b. Engine responsiveness tweaks — restore Windows defaults for Foreground
-        //     Priority Boost, Instant App Focus, and Instant Startup Apps.
-        TryStep("Restore foreground priority boost", () =>
-            new SystemStabilityService().DisableForegroundBoostAsync().GetAwaiter().GetResult());
-        TryStep("Restore instant app focus", () =>
-            new SystemStabilityService().DisableInstantAppFocusAsync().GetAwaiter().GetResult());
-        TryStep("Restore startup app delay", () =>
-            new SystemStabilityService().DisableInstantStartupAppsAsync().GetAwaiter().GetResult());
 
         // 7. Windows Update — remove ManagePreviewBuilds / BranchReadinessLevel policy
         TryStep("Remove Windows Update preview build block", () =>
@@ -86,13 +151,10 @@ public static class UninstallCleanupService
         TryStep("Restore Start web search", () =>
             new Win11CleanupService().RestoreWebSearchAsync().GetAwaiter().GetResult());
 
-        // 8. DNS — restore all active adapters to DHCP (System Default)
-        TryStep("Restore DNS to DHCP", () =>
-        {
-            var dhcp = DnsService.Profiles.FirstOrDefault(p => string.IsNullOrEmpty(p.Primary));
-            if (dhcp != null)
-                new DnsService().ApplyProfileAsync(dhcp).GetAwaiter().GetResult();
-        });
+        // 8. DNS — each adapter back to the DNS it had before Systema (it used to force every
+        //    adapter to automatic, wiping DNS the user had set themselves). Adapters whose DNS the
+        //    user changed since are left alone.
+        TryStep("Restore DNS", () => new DnsService().RestoreOriginalDns());
 
         // 9. StartWithWindows — delete the Systema Task Scheduler logon task + Run key fallback
         TryStep("Remove StartWithWindows task", () =>
@@ -102,7 +164,8 @@ public static class UninstallCleanupService
         //     active (force-kill + uninstall), restore the saved pre-boost system state
         TryStep("Restore any in-progress game boost settings", RestoreGameBoostStateFromDisk);
 
-        // 11. Systema registry key — delete HKCU\Software\Systema (settings, first-run marker)
+        // 11. Systema registry key — delete HKCU\Software\Systema (settings, first-run marker, and
+        //     the undo records, which every step above has now used). Last on purpose.
         TryStep("Delete HKCU\\Software\\Systema", () =>
             Registry.CurrentUser.DeleteSubKeyTree(@"Software\Systema", throwOnMissingSubKey: false));
 

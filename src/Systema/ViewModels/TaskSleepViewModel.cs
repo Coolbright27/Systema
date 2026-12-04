@@ -40,7 +40,7 @@ using WpfDependencyObject = System.Windows.DependencyObject;
 
 namespace Systema.ViewModels;
 
-public partial class TaskSleepViewModel : ObservableObject, IDisposable
+public partial class TaskSleepViewModel : ObservableObject, IDisposable, IAutoRefreshable
 {
     private static readonly LoggerService _log = LoggerService.Instance;
 
@@ -95,7 +95,10 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
     /// <summary>How long a window must stay fully covered before it can hidden-nap. Default 5 min.</summary>
     [ObservableProperty] private int  _hiddenNapGraceMs                = 300_000;
     [ObservableProperty] private bool _skipBusyMinimizedApps           = true;   // ON by default
-    [ObservableProperty] private int  _busyMinimizedCpuThresholdPercent = 20;
+    /// <summary>"Internet usage wakes apps" (Advanced timing and caps, Busy apps). On by default.</summary>
+    [ObservableProperty] private bool _internetUsageWakesApps          = true;
+    /// <summary>How much internet use counts, in KB/s: one of <see cref="InternetUsageWakeOptions"/>.</summary>
+    [ObservableProperty] private int  _internetUsageWakeKBps           = BusyAppRules.DefaultWakeAtKBps;
     [ObservableProperty] private int  _minimizedBriefWakeIntervalMs    = 60_000;
     [ObservableProperty] private int  _minimizedBriefWakeDurationMs    = 10_000;
     [ObservableProperty] private int  _minimizeDeepSleepThresholdMs    = 600_000;
@@ -144,6 +147,7 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
     public int[] HiddenNapDelayOptions         { get; } = { 1, 2, 3, 5, 10, 15, 30 };            // minutes
     public int[] TrayDeepWakeOptions           { get; } = { 5, 10, 15, 20, 30, 60 };             // minutes
     public int[] MinimizedDeepWakeOptions      { get; } = { 5, 10, 15, 20, 30, 60 };             // minutes
+    public IReadOnlyList<int> InternetUsageWakeOptions { get; } = BusyAppRules.WakeAtPresetsKBps;   // KB/s
 
     // ── Launch Boost ──────────────────────────────────────────────────────────
     [ObservableProperty] private bool _launchBoostEnabled           = false;
@@ -156,19 +160,36 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
     public int[] LaunchBoostDurationOptions { get; } = { 5, 10, 20, 40 };
 
     // ── Responsiveness (engine-gated) ─────────────────────────────────────────
-    // Foreground Priority Boost + Instant App Focus + Instant Startup Apps. All
-    // belong to the Systema Engine: they run only while the engine is on, default
-    // on when it is, and are forced off (and the cards gray out) when the engine is
-    // turned off.
+    // Foreground Priority Boost + Instant Startup Apps. Both belong to the Systema
+    // Engine: they run only while the engine is on, default on when it is, and are
+    // forced off (and the cards gray out) when the engine is turned off. ("Instant app
+    // focus" was retired in 0.7.393: see SystemStabilityService.RetireDeadTweaksAsync.)
     [ObservableProperty] private bool _foregroundBoostEnabled = true;
-    [ObservableProperty] private bool _instantAppFocusEnabled = true;
     [ObservableProperty] private bool _instantStartupApps     = true;
 
-    // ── Maximum System Responsiveness (MMCSS SystemResponsiveness = 0) ──────────
+    // ── Maximum System Responsiveness (MMCSS SystemResponsiveness = 10) ─────────
     // Engine-gated like the boosts above: on when the engine is on (default), forced
     // off and grayed when the engine is off. Sets the registry value; takes effect on
-    // the next restart. See OnMaxResponsivenessEnabledChanged.
+    // the next restart. See OnMaxResponsivenessEnabledChanged. 10 is the fastest Windows
+    // honours (it treats anything below 10 as 20).
     [ObservableProperty] private bool _maxResponsivenessEnabled = true;
+
+    /// <summary>What Windows is really using, asked of MMCSS: "Windows is using 10, ..." or
+    /// "... until you restart". Empty when Windows won't say.</summary>
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(HasMaxResponsivenessStatus))]
+    private string _maxResponsivenessStatus = string.Empty;
+    public bool HasMaxResponsivenessStatus => MaxResponsivenessStatus.Length > 0;
+
+    /// <summary>The status line for Maximum system responsiveness. Pure.</summary>
+    internal static string ResponsivenessStatus(bool switchOn, int? usingNow)
+    {
+        if (usingNow is not int now) return string.Empty;
+        int fastest = SystemStabilityService.SystemResponsivenessFastest;
+        if (switchOn)
+            return now == fastest ? $"Windows is using {fastest}, the fastest it allows."
+                                  : $"Windows is using {now} until you restart, then {fastest}.";
+        return $"Windows is using {now}.";
+    }
 
     // ── Reinforcements (engine-gated, default on) ──────────────────────────────
     // Network Throttling off pairs with Maximum System Responsiveness; Power Throttling
@@ -188,7 +209,6 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
     private static readonly bool _ramSupportsKeepKernel = SystemStabilityService.InstalledRamGb() >= 14;
     [ObservableProperty] private bool _keepKernelInRamEnabled = _ramSupportsKeepKernel;
     [ObservableProperty] private bool _fasterShutdownEnabled  = true;
-    [ObservableProperty] private bool _inputHookTimeoutEnabled = true;
     [ObservableProperty] private bool _serviceShutdownFastEnabled = true;
     [ObservableProperty] private bool _fastStartupOffEnabled = true;
     [ObservableProperty] private bool _backgroundAppsOffEnabled = true;
@@ -202,7 +222,6 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
     // Explorer wiping StartupDelay during logon) from being mistaken for "the user turned
     // it off" and saved as such; instead it's re-applied (healed) on the next launch.
     private bool _wantForegroundBoost      = true;
-    private bool _wantInstantAppFocus      = true;
     private bool _wantInstantStartupApps   = true;
     private bool _wantMaxResponsiveness    = true;
     private bool _wantNetworkThrottlingOff = true;
@@ -210,10 +229,11 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
     private bool _wantFastAppClose         = true;
     private bool _wantKeepKernelInRam      = _ramSupportsKeepKernel;
     private bool _wantFasterShutdown       = true;
-    private bool _wantInputHookTimeout     = true;
     private bool _wantServiceShutdownFast  = true;
     private bool _wantFastStartupOff       = true;
-    private bool _wantBackgroundAppsOff    = true;
+    // Off by default since 0.7.378 (Core/BackgroundAppsRules.cs): it stops Phone Link, Mail and
+    // other Store apps getting notifications while they're closed.
+    private bool _wantBackgroundAppsOff    = BackgroundAppsRules.DefaultOn;
 
     // ── Game Mode interaction ────────────────────────────────────────────────
     [ObservableProperty] private bool _suppressBriefWakesDuringGameMode = true;
@@ -293,6 +313,11 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
             });
 
         LoadSettings();
+        // "Disable background Store apps" is off by default since 0.7.378. Everyone it was on for
+        // gets Windows' own setting back, once (Core/BackgroundAppsRules.cs). It has to run before
+        // the engine applies its tweaks below, which would otherwise turn it back on from the old
+        // saved setting.
+        MoveBackgroundAppsToNewDefault();
         LoadWhitelist();
         Whitelist.CollectionChanged += (_, _) => OnPropertyChanged(nameof(NeverNapSummary));
         // The picker's app icons load in the background; redraw it once they're in.
@@ -322,16 +347,17 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
         else
         {
             _loadingSettings = true;
-            ForegroundBoostEnabled = InstantAppFocusEnabled = InstantStartupApps = MaxResponsivenessEnabled =
+            ForegroundBoostEnabled = InstantStartupApps = MaxResponsivenessEnabled =
                 NetworkThrottlingOffEnabled = PowerThrottlingOffEnabled = FastAppCloseEnabled =
-                KeepKernelInRamEnabled = FasterShutdownEnabled = InputHookTimeoutEnabled =
+                KeepKernelInRamEnabled = FasterShutdownEnabled =
                 ServiceShutdownFastEnabled = FastStartupOffEnabled = BackgroundAppsOffEnabled = false;
             _loadingSettings = false;
         }
 
         // Reinforce the boosts whenever the user plugs in / unplugs — a power-source change
-        // is a moment Windows sometimes re-touches power/perf settings, so we re-assert intent
-        // and refresh the toggles. The handler no-ops unless the engine is on.
+        // is a moment Windows sometimes re-touches power/perf settings, so we re-check intent
+        // and refresh the toggles. The handler no-ops unless the engine is on, and ignores the
+        // charge-level reports Windows sends in between.
         SystemEvents.PowerModeChanged += OnPowerModeChangedForThrottling;
 
         // StartupDelayInMSec lives in Explorer's Serialize key, which Explorer itself
@@ -359,16 +385,61 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
         _monitorTimer.Tick += (_, _) => RefreshMonitor();
         _monitorTimer.Start();
 
-        // Reinforcement: every 5 minutes, re-apply each boost the user wants and refresh the
-        // toggles to the live result. This heals any value Windows quietly reset (so "On"
-        // never lingers while the registry value is actually gone) and keeps the displayed
-        // state honest without the user having to restart. Idempotent registry writes; the
-        // tick no-ops while the engine is off (ApplyResponsivenessAsync is only meaningful then).
+        // Reinforcement: every 5 minutes, check each boost the user wants, re-apply only the ones
+        // Windows quietly reset (so "On" never lingers while the registry value is actually gone),
+        // and refresh the toggles to the live result. Reads unless something drifted; the tick
+        // no-ops while the engine is off (ApplyResponsivenessAsync is only meaningful then).
         _reinforceTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(5) };
         _reinforceTimer.Tick += (_, _) => { if (IsEnabled) _ = ApplyResponsivenessAsync(); };
         _reinforceTimer.Start();
 
         _log.Info("TaskSleepViewModel", $"Initialized — enabled={IsEnabled}");
+    }
+
+    /// <summary>Today's anchor (Services/ActivityFeed.cs): Store apps can run in the background again.</summary>
+    internal const string BackgroundAppsBackLine = "Store apps can run in the background again (new default)";
+
+    /// <summary>
+    /// The one-time move to "Disable background Store apps" being off by default
+    /// (Core/BackgroundAppsRules.cs): saves the new default and, for a PC the old default had
+    /// turned it on for, puts back what Windows had before Systema. Today says so when that let
+    /// Store apps run in the background again.
+    /// </summary>
+    private void MoveBackgroundAppsToNewDefault()
+    {
+        try
+        {
+            bool alreadyMoved;
+            using (var key = Registry.CurrentUser.OpenSubKey(RegKey, writable: false))
+                alreadyMoved = key?.GetValue(BackgroundAppsRules.MovedMarker) is int m && m == 1;
+
+            var decision = BackgroundAppsRules.Decide(new BackgroundAppsFacts(
+                AlreadyMoved: alreadyMoved,
+                TurnedOffNow: _stability.IsBackgroundAppsDisabled()));
+            if (decision.Step == BackgroundAppsStep.Nothing) return;
+
+            _wantBackgroundAppsOff = BackgroundAppsRules.DefaultOn;
+            using (var key = Registry.CurrentUser.CreateSubKey(RegKey, writable: true))
+            {
+                key.SetValue("BackgroundAppsOffEnabled", _wantBackgroundAppsOff ? 1 : 0, RegistryValueKind.DWord);
+                key.SetValue(BackgroundAppsRules.MovedMarker, 1, RegistryValueKind.DWord);
+            }
+            _log.Info("TaskSleepViewModel", $"Disable background Store apps: off by default now ({decision.Rule})");
+
+            if (decision.Step == BackgroundAppsStep.HandBack)
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await _stability.DisableBackgroundAppsOffAsync();   // what Windows had before Systema
+                        if (!_stability.IsBackgroundAppsDisabled())
+                            _log.Info("TaskSleepViewModel", BackgroundAppsBackLine);
+                        RefreshResponsivenessDisplay();
+                    }
+                    catch (Exception ex) { _log.Warn("TaskSleepViewModel", $"Handing back background Store apps failed: {ex.Message}"); }
+                });
+        }
+        catch (Exception ex) { _log.Warn("TaskSleepViewModel", $"Moving background Store apps to the new default failed: {ex.Message}"); }
     }
 
     /// <summary>
@@ -450,15 +521,12 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
             if (_launchBoostBeforeEngineOff && !LaunchBoostEnabled)
                 LaunchBoostEnabled = true;   // cascades → re-arms Launch Boost + persists
 
-            // Engine turned ON → RESET intent: all boosts back on by design (the off→on
-            // cycle re-enables them). Persist the reset intent, apply it to Windows, then the
-            // toggles reflect the live result (see ApplyResponsivenessAsync).
-            _wantForegroundBoost = _wantInstantAppFocus = _wantInstantStartupApps =
-                _wantMaxResponsiveness = _wantNetworkThrottlingOff =
-                _wantFastAppClose = _wantFasterShutdown = _wantInputHookTimeout =
-                _wantServiceShutdownFast = _wantFastStartupOff = _wantBackgroundAppsOff = true;
-            _wantKeepKernelInRam = _ramSupportsKeepKernel;   // default on only at >= 14 GB
-            _wantPowerThrottlingOff = false;   // Power Throttling stays ON (efficiency); the engine no longer disables it
+            // Engine turned ON → put back exactly the switches you had on. It used to reset every
+            // switch to on here, so turning the engine off and on quietly undid every switch you
+            // had turned off (audit #23). Turning the engine off never changes what you chose (the
+            // off path below writes the toggles with the handlers suppressed), so the saved
+            // choices are still yours. ApplyResponsivenessAsync applies only the ones you want,
+            // and then the toggles show the live result.
             SaveSettings();
             _ = ApplyResponsivenessAsync();
         }
@@ -469,7 +537,6 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
             // the grayed-off state isn't mistaken for the user's saved preference.
             _loadingSettings = true;
             ForegroundBoostEnabled      = false;
-            InstantAppFocusEnabled      = false;
             InstantStartupApps          = false;
             MaxResponsivenessEnabled    = false;
             NetworkThrottlingOffEnabled = false;
@@ -477,13 +544,11 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
             FastAppCloseEnabled         = false;
             KeepKernelInRamEnabled      = false;
             FasterShutdownEnabled       = false;
-            InputHookTimeoutEnabled     = false;
             ServiceShutdownFastEnabled  = false;
             FastStartupOffEnabled       = false;
             BackgroundAppsOffEnabled    = false;
             _loadingSettings = false;
             _ = _stability.DisableForegroundBoostAsync();
-            _ = _stability.DisableInstantAppFocusAsync();
             _ = _stability.DisableInstantStartupAppsAsync();
             _ = _stability.DisableMaxResponsivenessAsync();
             _ = _stability.DisableNetworkThrottlingOffAsync();
@@ -491,7 +556,6 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
             _ = _stability.DisableFastAppCloseAsync();
             _ = _stability.DisableKeepKernelInRamAsync();
             _ = _stability.DisableFasterShutdownAsync();
-            _ = _stability.DisableInputHookTimeoutAsync();
             _ = _stability.DisableServiceShutdownFastAsync();
             _ = _stability.EnableFastStartupAsync();                  // revert: Fast Startup back on
             _ = _stability.DisableBackgroundAppsOffAsync();           // revert: allow background apps again
@@ -535,24 +599,15 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
     /// Task Sleep is off the whole card is grayed and the master toggle disabled.</summary>
     public bool CanUseLaunchBoost => IsEnabled;
 
-    // ── Responsiveness (Foreground Priority Boost + Instant App Focus) ─────────
+    // ── Responsiveness (Foreground Priority Boost + Instant Startup Apps) ──────
     // Each persists the user's choice via SaveSettings() so a boost turned off while the
-    // engine is on stays off across restarts (until the engine is cycled off→on).
+    // engine is on stays off across restarts, and across turning the engine off and on.
     partial void OnForegroundBoostEnabledChanged(bool value)
     {
         if (_loadingSettings) return;
         _wantForegroundBoost = value;
         if (value) _ = _stability.EnableForegroundBoostAsync();
         else       _ = _stability.DisableForegroundBoostAsync();
-        SaveSettings();
-    }
-
-    partial void OnInstantAppFocusEnabledChanged(bool value)
-    {
-        if (_loadingSettings) return;
-        _wantInstantAppFocus = value;
-        if (value) _ = _stability.EnableInstantAppFocusAsync();
-        else       _ = _stability.DisableInstantAppFocusAsync();
         SaveSettings();
     }
 
@@ -567,8 +622,9 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
 
     // ── Maximum System Responsiveness (engine-gated) ───────────────────────────
     // Part of the engine like the boosts above. Writes MMCSS SystemResponsiveness
-    // (0 = on, 20 = Windows default; takes effect on the next restart) and keeps the
-    // opt-in flag in sync so GameBooster's VSync self-heal honours the choice.
+    // (10 = on, the fastest Windows allows; off puts back what was there; takes effect on
+    // the next restart) and keeps the opt-in flag in sync so GameBooster's VSync
+    // self-heal honours the choice.
     partial void OnMaxResponsivenessEnabledChanged(bool value)
     {
         if (_loadingSettings) return;
@@ -633,15 +689,6 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
         SaveSettings();
     }
 
-    partial void OnInputHookTimeoutEnabledChanged(bool value)
-    {
-        if (_loadingSettings) return;
-        _wantInputHookTimeout = value;
-        if (value) _ = _stability.EnableInputHookTimeoutAsync();
-        else       _ = _stability.DisableInputHookTimeoutAsync();
-        SaveSettings();
-    }
-
     partial void OnServiceShutdownFastEnabledChanged(bool value)
     {
         if (_loadingSettings) return;
@@ -674,39 +721,85 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
     /// Windows state, then refreshes the toggles so they reflect what actually stuck. This is
     /// the "on by default + self-heal" path: a value Windows reset (e.g. an Explorer startup
     /// clobber or a feature update) is re-asserted here on the next launch / engine-on.
+    ///
+    /// Only the boosts that are ON are touched. This used to write the Windows default for every
+    /// boost that was off, on every launch and every 5 minutes, so a value the user had set
+    /// themselves was reset over and over (Fast Startup came back on for anyone who had it off),
+    /// and a settings-change broadcast went out each time. Turning a switch off now restores the
+    /// original once (its OnChanged handler); after that, Windows' value is left alone.
     /// </summary>
     private Task ApplyResponsivenessAsync() => Task.Run(async () =>
     {
         try
         {
-            if (_wantForegroundBoost)      await _stability.EnableForegroundBoostAsync();      else await _stability.DisableForegroundBoostAsync();
-            if (_wantInstantAppFocus)      await _stability.EnableInstantAppFocusAsync();      else await _stability.DisableInstantAppFocusAsync();
-            if (_wantInstantStartupApps)   await _stability.EnableInstantStartupAppsAsync();   else await _stability.DisableInstantStartupAppsAsync();
-            if (_wantMaxResponsiveness)  { await _stability.EnableMaxResponsivenessAsync();  _settings.MaxResponsivenessEnabled = true;  }
-            else                         { await _stability.DisableMaxResponsivenessAsync(); _settings.MaxResponsivenessEnabled = false; }
-            if (_wantNetworkThrottlingOff) await _stability.EnableNetworkThrottlingOffAsync(); else await _stability.DisableNetworkThrottlingOffAsync();
-            if (_wantPowerThrottlingOff)   await _stability.EnablePowerThrottlingOffAsync();   else await _stability.DisablePowerThrottlingOffAsync();
-            if (_wantFastAppClose)         await _stability.EnableFastAppCloseAsync();          else await _stability.DisableFastAppCloseAsync();
-            if (_wantKeepKernelInRam)      await _stability.EnableKeepKernelInRamAsync();       else await _stability.DisableKeepKernelInRamAsync();
-            if (_wantFasterShutdown)       await _stability.EnableFasterShutdownAsync();        else await _stability.DisableFasterShutdownAsync();
-            if (_wantInputHookTimeout)     await _stability.EnableInputHookTimeoutAsync();      else await _stability.DisableInputHookTimeoutAsync();
-            if (_wantServiceShutdownFast)  await _stability.EnableServiceShutdownFastAsync();   else await _stability.DisableServiceShutdownFastAsync();
-
-            // Fast Startup off is heavier (powercfg), so only act when the live state isn't
-            // already what we want — this avoids spawning powercfg on every launch.
-            if (_wantFastStartupOff) { if (!_stability.IsFastStartupDisabled()) await _stability.DisableFastStartupAsync(); }
-            else                     { if (_stability.IsFastStartupDisabled())  await _stability.EnableFastStartupAsync();  }
-            if (_wantBackgroundAppsOff) await _stability.EnableBackgroundAppsOffAsync(); else await _stability.DisableBackgroundAppsOffAsync();
+            // Each boost is written only when Windows doesn't hold it any more. Writing every one
+            // of them every 5 minutes and on every power report sent a settings-change notice to
+            // every open window each time (Instant app focus) and logged eleven lines, for nothing.
+            if (_wantForegroundBoost      && !_stability.IsForegroundBoostEnabled())    await _stability.EnableForegroundBoostAsync();
+            if (_wantInstantStartupApps   && !_stability.IsStartupAppDelayDisabled())   await _stability.EnableInstantStartupAppsAsync();
+            if (_wantMaxResponsiveness)
+            {
+                if (!_stability.IsMaxResponsivenessEnabled()) await _stability.EnableMaxResponsivenessAsync();
+                _settings.MaxResponsivenessEnabled = true;
+            }
+            if (_wantNetworkThrottlingOff && !_stability.IsNetworkThrottlingDisabled()) await _stability.EnableNetworkThrottlingOffAsync();
+            if (_wantPowerThrottlingOff   && !_stability.IsPowerThrottlingDisabled())   await _stability.EnablePowerThrottlingOffAsync();
+            if (_wantFastAppClose         && !_stability.IsFastAppCloseEnabled())       await _stability.EnableFastAppCloseAsync();
+            if (_wantKeepKernelInRam      && !_stability.IsKeepKernelInRamEnabled())    await _stability.EnableKeepKernelInRamAsync();
+            if (_wantFasterShutdown       && !_stability.IsFasterShutdownEnabled())     await _stability.EnableFasterShutdownAsync();
+            if (_wantServiceShutdownFast  && !_stability.IsServiceShutdownFastEnabled()) await _stability.EnableServiceShutdownFastAsync();
+            if (_wantFastStartupOff       && !_stability.IsFastStartupDisabled())       await _stability.DisableFastStartupAsync();
+            if (_wantBackgroundAppsOff    && !_stability.IsBackgroundAppsDisabled())    await _stability.EnableBackgroundAppsOffAsync();
         }
         catch (Exception ex) { _log.Warn("TaskSleepViewModel", $"ApplyResponsivenessAsync failed: {ex.Message}"); }
         finally { RefreshResponsivenessDisplay(); }
     });
 
+    // ── The switches show what's really applied ───────────────────────────────
+    // While this page is open MainViewModel refreshes it every second (5 s unfocused), and every
+    // tweak switch is re-read from Windows then. Something that changed a value behind a switch
+    // (Auto Pilot, Windows, another tool) used to show only at the 5-minute reinforce, and never
+    // while the engine was off. The reads are plain registry reads, done off the UI thread. A
+    // switch you just flipped is left alone for a moment, so a read can't race your own change.
+    private long _lastOwnChangeAt;
+    private const int OwnChangeGraceMs = 3000;
+
+    public Task RefreshAsync()
+    {
+        if (Environment.TickCount64 - Interlocked.Read(ref _lastOwnChangeAt) < OwnChangeGraceMs)
+            return Task.CompletedTask;
+        return Task.Run(RefreshResponsivenessDisplay);
+    }
+
+    /// <summary>
+    /// Auto Pilot turning Foreground priority boost on. Through this page, so what the engine
+    /// wants and the switch follow: it used to write Windows directly, the switch kept saying Off,
+    /// and turning the engine off and on again took the boost away.
+    /// </summary>
+    internal async Task TurnOnForegroundBoostAsync()
+    {
+        _wantForegroundBoost = true;
+        if (!_stability.IsForegroundBoostEnabled()) await _stability.EnableForegroundBoostAsync();
+        _settings.ForegroundBoostEnabled = true;
+        SaveSettings();
+        RefreshResponsivenessDisplay();
+    }
+
+    /// <summary>Auto Pilot turning Maximum system responsiveness on, the same way.</summary>
+    internal async Task TurnOnMaxResponsivenessAsync()
+    {
+        _wantMaxResponsiveness = true;
+        if (!_stability.IsMaxResponsivenessEnabled()) await _stability.EnableMaxResponsivenessAsync();
+        _settings.MaxResponsivenessEnabled = true;
+        SaveSettings();
+        RefreshResponsivenessDisplay();
+    }
+
     /// <summary>
     /// Re-reads the LIVE Windows value for every responsiveness boost into its toggle, so a
     /// switch reads "On" only when the registry value is actually set (never a stale saved
-    /// preference). The detectors are read on the CALLING thread (some spawn sc.exe, so this
-    /// must not be the UI thread); only the property assignments are marshalled to the UI
+    /// preference). The detectors are read on the CALLING thread (registry reads; keep them off
+    /// the UI thread all the same); only the property assignments are marshalled to the UI
     /// thread, where the per-toggle OnChanged handlers are suppressed (via
     /// <see cref="_loadingSettings"/>) so this never re-applies or persists anything.
     /// </summary>
@@ -714,15 +807,14 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
     {
         // Read live state here (off the UI thread when called from a background apply).
         bool fgBoost      = _stability.IsForegroundBoostEnabled();
-        bool appFocus     = _stability.IsInstantAppFocusEnabled();
         bool startupApps  = _stability.IsStartupAppDelayDisabled();
         bool maxResp      = _stability.IsMaxResponsivenessEnabled();
+        string respStatus = ResponsivenessStatus(maxResp, _stability.EffectiveSystemResponsiveness());
         bool netThrottle  = _stability.IsNetworkThrottlingDisabled();
         bool pwrThrottle  = _stability.IsPowerThrottlingDisabled();
         bool fastClose    = _stability.IsFastAppCloseEnabled();
         bool keepKernel   = _stability.IsKeepKernelInRamEnabled();
         bool fastShutdown = _stability.IsFasterShutdownEnabled();
-        bool inputHook    = _stability.IsInputHookTimeoutEnabled();
         bool svcShutdown  = _stability.IsServiceShutdownFastEnabled();
         bool fastStartOff = _stability.IsFastStartupDisabled();
         bool bgAppsOff    = _stability.IsBackgroundAppsDisabled();
@@ -734,15 +826,14 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
             try
             {
                 ForegroundBoostEnabled      = fgBoost;
-                InstantAppFocusEnabled      = appFocus;
                 InstantStartupApps          = startupApps;
                 MaxResponsivenessEnabled    = maxResp;
+                MaxResponsivenessStatus     = respStatus;
                 NetworkThrottlingOffEnabled = netThrottle;
                 PowerThrottlingOffEnabled   = pwrThrottle;
                 FastAppCloseEnabled         = fastClose;
                 KeepKernelInRamEnabled      = keepKernel;
                 FasterShutdownEnabled       = fastShutdown;
-                InputHookTimeoutEnabled     = inputHook;
                 ServiceShutdownFastEnabled  = svcShutdown;
                 FastStartupOffEnabled       = fastStartOff;
                 BackgroundAppsOffEnabled    = bgAppsOff;
@@ -758,10 +849,23 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
     /// <summary>Reinforces every responsiveness boost on plug-in / unplug. A power-source
     /// transition is a moment Windows sometimes re-touches power/perf settings, so we re-assert
     /// the user's intent (and refresh the toggles to the live result) whenever it happens.</summary>
+    /// <remarks>Only a real plug-in or unplug. Windows reports a status change for every charge
+    /// level tick and charging pause too, and each one used to rewrite every boost.</remarks>
     private void OnPowerModeChangedForThrottling(object sender, PowerModeChangedEventArgs e)
     {
         if (e.Mode != PowerModes.StatusChange) return;
+        bool onBattery = IsOnBatteryNow();
+        if (onBattery == _onBatteryAtLastCheck) return;
+        _onBatteryAtLastCheck = onBattery;
         if (IsEnabled) _ = ApplyResponsivenessAsync();
+    }
+
+    private volatile bool _onBatteryAtLastCheck = IsOnBatteryNow();
+
+    private static bool IsOnBatteryNow()
+    {
+        try { return System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Offline; }
+        catch { return false; }
     }
 
     /// <summary>The responsiveness boosts can only be used while the engine is on.
@@ -791,7 +895,13 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
         PushSettings();
     }
     partial void OnSkipBusyMinimizedAppsChanged(bool value)           => PushSettings();
-    partial void OnBusyMinimizedCpuThresholdPercentChanged(int value) => PushSettings();
+    partial void OnInternetUsageWakesAppsChanged(bool value)          => PushSettings();
+    partial void OnInternetUsageWakeKBpsChanged(int value)
+    {
+        int c = BusyAppRules.WakeAtKBps(value);   // always one of the presets
+        if (c != value) { InternetUsageWakeKBps = c; return; }
+        PushSettings();
+    }
     partial void OnMinimizedBriefWakeIntervalMsChanged(int value)    => PushSettings();
     partial void OnMinimizedBriefWakeDurationMsChanged(int value)    => PushSettings();
     partial void OnMinimizeDeepSleepThresholdMsChanged(int value)    => PushSettings();
@@ -1128,7 +1238,8 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
         HiddenNapEnabled                = HiddenNapEnabled,
         HiddenNapGraceMs                = Math.Max(HiddenNapGraceMs, 60_000),
         SkipBusyMinimizedApps           = SkipBusyMinimizedApps,
-        BusyMinimizedCpuThresholdPercent = BusyMinimizedCpuThresholdPercent,
+        InternetUsageWakesApps          = InternetUsageWakesApps,
+        InternetUsageWakeKBps           = BusyAppRules.WakeAtKBps(InternetUsageWakeKBps),
         MinimizedBriefWakeIntervalMs    = MinimizedBriefWakeIntervalMs,
         MinimizedBriefWakeDurationMs    = MinimizedBriefWakeDurationMs,
         MinimizeDeepSleepThresholdMs    = Math.Max(MinimizeDeepSleepThresholdMs, 60_000),
@@ -1196,10 +1307,9 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
             HiddenNapEnabled                = ReadBool(key, "HiddenNapEnabled",                true);
             HiddenNapGraceMs                = Math.Clamp(ReadInt(key, "HiddenNapGraceMs", 300_000), 60_000, 3_600_000);
             SkipBusyMinimizedApps           = ReadBool(key, "SkipBusyMinimizedApps",           true);
-            // No UI exposes this threshold, so a saved 30 is always the old default — migrate it to 20.
-            int busyPct = ReadInt(key, "BusyMinimizedCpuThresholdPercent", 20);
-            if (busyPct == 30) busyPct = 20;
-            BusyMinimizedCpuThresholdPercent = Math.Clamp(busyPct, 1, 100);
+            // (The old 20% busy-CPU threshold is no longer read: Core/BusyAppRules.cs decides.)
+            InternetUsageWakesApps          = ReadBool(key, "InternetUsageWakesApps",          true);
+            InternetUsageWakeKBps           = BusyAppRules.WakeAtKBps(ReadInt(key, "InternetUsageWakeKBps", BusyAppRules.DefaultWakeAtKBps));
             MinimizedBriefWakeIntervalMs    = Math.Clamp(ReadInt(key, "MinimizedBriefWakeIntervalMs",    60_000), 1_000, 3_600_000);
             MinimizedBriefWakeDurationMs    = Math.Clamp(ReadInt(key, "MinimizedBriefWakeDurationMs",    10_000), 500, 300_000);
             MinimizeDeepSleepThresholdMs    = Math.Clamp(ReadInt(key, "MinimizeDeepSleepThresholdMs",   600_000), 60_000, 3_600_000);
@@ -1233,8 +1343,8 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
             // Responsiveness boosts — load the user's INTENT (persisted, default ON) into the
             // _want* fields. The toggles themselves are set from the LIVE Windows state after
             // the on-launch apply (see ApplyResponsivenessAsync / RefreshResponsivenessDisplay),
-            // so a switch reads "On" only when the registry value is actually set. An engine
-            // off→on cycle resets intent back on (see OnIsEnabledChanged).
+            // so a switch reads "On" only when the registry value is actually set. Turning the
+            // engine off and on keeps this intent (see OnIsEnabledChanged).
             _wantForegroundBoost      = ReadBool(key, "ForegroundBoostEnabled",      true);
             _wantNetworkThrottlingOff = ReadBool(key, "NetworkThrottlingOffEnabled", true);
             // New key with default ON (throttling active). Existing users lack it, so they migrate to
@@ -1243,13 +1353,17 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
             _wantFastAppClose         = ReadBool(key, "FastAppCloseEnabled",         true);
             _wantKeepKernelInRam      = ReadBool(key, "KeepKernelInRamEnabled",      _ramSupportsKeepKernel);
             _wantFasterShutdown       = ReadBool(key, "FasterShutdownEnabled",       true);
-            _wantInputHookTimeout     = ReadBool(key, "InputHookTimeoutEnabled",     true);
             _wantServiceShutdownFast  = ReadBool(key, "ServiceShutdownFastEnabled",  true);
             _wantFastStartupOff       = ReadBool(key, "FastStartupOffEnabled",       true);
-            _wantBackgroundAppsOff    = ReadBool(key, "BackgroundAppsOffEnabled",    true);
-            _wantInstantAppFocus      = ReadBool(key, "InstantAppFocusEnabled",      true);
+            _wantBackgroundAppsOff    = ReadBool(key, "BackgroundAppsOffEnabled",    BackgroundAppsRules.DefaultOn);
             _wantInstantStartupApps   = ReadBool(key, "InstantStartupApps",          true);
             _wantMaxResponsiveness    = ReadBool(key, "MaxResponsivenessEnabled",    true);
+
+            // Retired in 0.7.393 (SystemStabilityService.RetireDeadTweaksAsync). A saved switch for
+            // either means this PC has run them: what they replaced is put back once, then the saved
+            // switches go, so it never runs again.
+            if (key.GetValue("InstantAppFocusEnabled") != null || key.GetValue("InputHookTimeoutEnabled") != null)
+                _ = RetireDeadTweaksOnceAsync();
         }
         catch (Exception ex)
         {
@@ -1261,9 +1375,28 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
         }
     }
 
+    /// <summary>
+    /// Instant app focus and Input hook timeout, retired in 0.7.393: puts back what they replaced
+    /// (SystemStabilityService.RetireDeadTweaksAsync), then removes their saved switches, so this
+    /// runs once. If removing them fails, it simply runs again next start (putting back twice
+    /// changes nothing: a value no longer Systema's is left alone).
+    /// </summary>
+    private async Task RetireDeadTweaksOnceAsync()
+    {
+        await _stability.RetireDeadTweaksAsync();
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(RegKey, writable: true);
+            key?.DeleteValue("InstantAppFocusEnabled",  throwOnMissingValue: false);
+            key?.DeleteValue("InputHookTimeoutEnabled", throwOnMissingValue: false);
+        }
+        catch (Exception ex) { _log.Warn("TaskSleepViewModel", $"Removing the retired switches failed: {ex.Message}"); }
+    }
+
     private void SaveSettings()
     {
         if (_loadingSettings) return;   // never persist while loading from the registry
+        Interlocked.Exchange(ref _lastOwnChangeAt, Environment.TickCount64);   // RefreshAsync waits a moment
         var caller = new System.Diagnostics.StackTrace(1, false).ToString().Split('\n')[0].Trim();
         _log.Info("TaskSleepViewModel",
             $"SaveSettings called — NappedCpuCapPercent={NappedCpuCapPercent}, " +
@@ -1284,7 +1417,8 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
             key.SetValue("HiddenNapEnabled",                HiddenNapEnabled        ? 1 : 0, RegistryValueKind.DWord);
             key.SetValue("HiddenNapGraceMs",                HiddenNapGraceMs,                RegistryValueKind.DWord);
             key.SetValue("SkipBusyMinimizedApps",           SkipBusyMinimizedApps   ? 1 : 0, RegistryValueKind.DWord);
-            key.SetValue("BusyMinimizedCpuThresholdPercent", BusyMinimizedCpuThresholdPercent, RegistryValueKind.DWord);
+            key.SetValue("InternetUsageWakesApps",          InternetUsageWakesApps  ? 1 : 0, RegistryValueKind.DWord);
+            key.SetValue("InternetUsageWakeKBps",           InternetUsageWakeKBps,           RegistryValueKind.DWord);
             key.SetValue("MinimizedBriefWakeIntervalMs",    MinimizedBriefWakeIntervalMs,     RegistryValueKind.DWord);
             key.SetValue("MinimizedBriefWakeDurationMs",    MinimizedBriefWakeDurationMs,     RegistryValueKind.DWord);
             key.SetValue("MinimizeDeepSleepThresholdMs",    MinimizeDeepSleepThresholdMs,     RegistryValueKind.DWord);
@@ -1323,11 +1457,9 @@ public partial class TaskSleepViewModel : ObservableObject, IDisposable
             key.SetValue("FastAppCloseEnabled",         _wantFastAppClose         ? 1 : 0, RegistryValueKind.DWord);
             key.SetValue("KeepKernelInRamEnabled",      _wantKeepKernelInRam      ? 1 : 0, RegistryValueKind.DWord);
             key.SetValue("FasterShutdownEnabled",       _wantFasterShutdown       ? 1 : 0, RegistryValueKind.DWord);
-            key.SetValue("InputHookTimeoutEnabled",     _wantInputHookTimeout     ? 1 : 0, RegistryValueKind.DWord);
             key.SetValue("ServiceShutdownFastEnabled",  _wantServiceShutdownFast  ? 1 : 0, RegistryValueKind.DWord);
             key.SetValue("FastStartupOffEnabled",       _wantFastStartupOff       ? 1 : 0, RegistryValueKind.DWord);
             key.SetValue("BackgroundAppsOffEnabled",    _wantBackgroundAppsOff    ? 1 : 0, RegistryValueKind.DWord);
-            key.SetValue("InstantAppFocusEnabled",      _wantInstantAppFocus      ? 1 : 0, RegistryValueKind.DWord);
             key.SetValue("InstantStartupApps",          _wantInstantStartupApps   ? 1 : 0, RegistryValueKind.DWord);
             key.SetValue("MaxResponsivenessEnabled",    _wantMaxResponsiveness    ? 1 : 0, RegistryValueKind.DWord);
             _log.Info("TaskSleepViewModel", $"SaveSettings completed successfully — NappedCpuCapPercent={NappedCpuCapPercent}");

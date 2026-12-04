@@ -1,380 +1,241 @@
-<!-- AllowsTransparency removed — see MainWindow.xaml VSync warning comment.
-     Layered windows break NVIDIA driver-level VSync for the foreground game. -->
+<!-- A standard Windows window: Windows' own title bar (ThemeManager.FollowTheme keeps it light or
+     dark with the theme) and the app's palette, like the other dialogs. No AllowsTransparency:
+     see MainWindow.xaml's VSync warning. -->
 <Window x:Class="Systema.Views.DiagnosticsReportWindow"
         TextOptions.TextFormattingMode="Display"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Systema — Activity Log"
-        Height="820" Width="1060"
-        MinHeight="540" MinWidth="760"
-        WindowStyle="None"
-        Background="#0F0F10"
+        Title="Activity log - Systema"
+        Height="760" Width="1000"
+        MinHeight="480" MinWidth="720"
         WindowStartupLocation="CenterScreen"
-        Topmost="False">
-    <WindowChrome.WindowChrome>
-        <WindowChrome CaptionHeight="0"
-                      CornerRadius="0"
-                      GlassFrameThickness="0"
-                      ResizeBorderThickness="6"
-                      UseAeroCaptionButtons="False"/>
-    </WindowChrome.WindowChrome>
+        Background="{DynamicResource BgPrimaryBrush}"
+        WindowStyle="SingleBorderWindow"
+        ResizeMode="CanResize">
 
-    <Border Background="#0F0F10"
-            BorderBrush="#38BDF8"
-            BorderThickness="1">
+    <Grid Margin="28,24,28,24">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>  <!-- 0: header -->
+            <RowDefinition Height="16"/>
+            <RowDefinition Height="Auto"/>  <!-- 2: show, counts, search -->
+            <RowDefinition Height="12"/>
+            <RowDefinition Height="*"/>     <!-- 4: the log -->
+            <RowDefinition Height="16"/>
+            <RowDefinition Height="Auto"/>  <!-- 6: buttons -->
+        </Grid.RowDefinitions>
 
-        <Grid>
-            <Grid.RowDefinitions>
-                <RowDefinition Height="48"/>
-                <RowDefinition Height="*"/>
-                <RowDefinition Height="Auto"/>
-            </Grid.RowDefinitions>
+        <!-- Header -->
+        <StackPanel Grid.Row="0">
+            <TextBlock Text="Activity log" Style="{StaticResource HeadingLarge}"/>
+            <TextBlock Style="{StaticResource CaptionText}" Margin="0,4,0,0" TextWrapping="Wrap"
+                       Foreground="{DynamicResource TextSecondaryBrush}"
+                       Text="What Systema has been doing. It updates every 2 seconds and keeps the last 3,000 entries. To get help, copy the full report and paste it in our Discord."/>
+        </StackPanel>
 
-            <!-- ── Title Bar ── -->
-            <Border Grid.Row="0"
-                    Background="#0B0B0C"
-                    MouseLeftButtonDown="TitleBar_MouseDown">
-                <Grid Margin="16,0">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <Ellipse Width="12" Height="12" Fill="#38BDF8" Margin="0,0,10,0">
-                            <Ellipse.Effect>
-                                <DropShadowEffect Color="#38BDF8" BlurRadius="8" ShadowDepth="0"/>
-                            </Ellipse.Effect>
-                        </Ellipse>
-                        <TextBlock Text="SYSTEMA" FontWeight="Bold" FontSize="13"
-                                   Foreground="#E8EAF0" VerticalAlignment="Center"/>
-                        <TextBlock Text="  ·  Activity Log" FontSize="13"
-                                   Foreground="#6B7A99" VerticalAlignment="Center"/>
-                    </StackPanel>
-                    <Button Grid.Column="1" Click="Close_Click" Width="32" Height="32"
-                            Background="Transparent" BorderThickness="0">
-                        <TextBlock Text="✕" FontSize="12" Foreground="#6B7A99"/>
-                    </Button>
-                </Grid>
-            </Border>
+        <!-- Show, counts, search -->
+        <Grid Grid.Row="2">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
 
-            <!-- ── Body ── -->
-            <Grid Grid.Row="1" Margin="20,14,20,8">
+            <StackPanel Grid.Column="0" Orientation="Horizontal">
+                <TextBlock Text="Show" Style="{StaticResource BodyText}"
+                           VerticalAlignment="Center" Margin="0,0,10,0"/>
+                <ComboBox x:Name="FilterBox" Width="150"
+                          Style="{StaticResource DarkComboBox}"
+                          AutomationProperties.Name="Show"
+                          SelectionChanged="Filter_Changed">
+                    <ComboBoxItem Tag="All"     Content="Everything" IsSelected="True"/>
+                    <ComboBoxItem Tag="Info"    Content="Info"/>
+                    <ComboBoxItem Tag="Warning" Content="Warnings"/>
+                    <ComboBoxItem Tag="Error"   Content="Errors"/>
+                </ComboBox>
+            </StackPanel>
+
+            <StackPanel Grid.Column="1" Orientation="Horizontal"
+                        VerticalAlignment="Center" Margin="16,0">
+                <TextBlock x:Name="CountText" Text="0 entries"
+                           Style="{StaticResource CaptionText}"
+                           Foreground="{DynamicResource TextSecondaryBrush}"
+                           VerticalAlignment="Center" Margin="0,0,12,0"/>
+                <TextBlock x:Name="ErrorCountText" Text=""
+                           Style="{StaticResource CaptionText}"
+                           Foreground="{DynamicResource TextPrimaryBrush}"
+                           FontWeight="SemiBold" VerticalAlignment="Center"/>
+            </StackPanel>
+
+            <!-- Search, with Windows' "Search" hint while empty -->
+            <Grid Grid.Column="2" Width="240" Margin="0,0,10,0">
+                <TextBox x:Name="SearchBox"
+                         Style="{StaticResource DarkTextBox}"
+                         AutomationProperties.Name="Search the log"
+                         VerticalContentAlignment="Center"
+                         TextChanged="Search_Changed"/>
+                <TextBlock x:Name="SearchHint" Text="Search"
+                           Style="{StaticResource BodyText}"
+                           Foreground="{DynamicResource TextTertiaryBrush}"
+                           IsHitTestVisible="False"
+                           VerticalAlignment="Center" Margin="12,0,0,0"/>
+            </Grid>
+
+            <Button Grid.Column="3" Content="Open log"
+                    Style="{StaticResource GhostButton}" Padding="14,7"
+                    ToolTip="Opens the log file in your text editor."
+                    Click="OpenLogFile_Click"/>
+        </Grid>
+
+        <!-- The log -->
+        <Border Grid.Row="4" Style="{StaticResource Card}" Padding="0">
+            <Grid>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="8"/>
                     <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
 
-                <!-- ── Toolbar ── -->
-                <Grid Grid.Row="0">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-
-                    <!-- Level filter pills -->
-                    <StackPanel Grid.Column="0" Orientation="Horizontal">
-                        <Button x:Name="BtnAll"   Tag="All"     Content="ALL"   Click="Filter_Click" Margin="0,0,4,0"/>
-                        <Button x:Name="BtnInfo"  Tag="Info"    Content="INFO"  Click="Filter_Click" Margin="0,0,4,0"/>
-                        <Button x:Name="BtnWarn"  Tag="Warning" Content="WARN"  Click="Filter_Click" Margin="0,0,4,0"/>
-                        <Button x:Name="BtnError" Tag="Error"   Content="ERROR" Click="Filter_Click"/>
-                        <StackPanel.Resources>
-                            <Style TargetType="Button">
-                                <Setter Property="Background"   Value="#1A2235"/>
-                                <Setter Property="Foreground"   Value="#6B7A99"/>
-                                <Setter Property="BorderThickness" Value="0"/>
-                                <Setter Property="FontSize"     Value="11"/>
-                                <Setter Property="FontWeight"   Value="Bold"/>
-                                <Setter Property="Padding"      Value="13,7"/>
-                                <Setter Property="Template">
-                                    <Setter.Value>
-                                        <ControlTemplate TargetType="Button">
-                                            <Border Background="{TemplateBinding Background}"
-                                                    CornerRadius="5"
-                                                    Padding="{TemplateBinding Padding}">
-                                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                            </Border>
-                                            <ControlTemplate.Triggers>
-                                                <Trigger Property="IsMouseOver" Value="True">
-                                                    <Setter Property="Opacity" Value="0.85"/>
-                                                </Trigger>
-                                            </ControlTemplate.Triggers>
-                                        </ControlTemplate>
-                                    </Setter.Value>
-                                </Setter>
-                            </Style>
-                        </StackPanel.Resources>
-                    </StackPanel>
-
-                    <!-- Status indicators (centre) -->
-                    <StackPanel Grid.Column="1" Orientation="Horizontal"
-                                VerticalAlignment="Center" Margin="16,0">
-                        <!-- LIVE badge -->
-                        <Border Background="#071A0D" CornerRadius="4" Padding="8,4" Margin="0,0,12,0">
-                            <StackPanel Orientation="Horizontal">
-                                <Ellipse Width="7" Height="7" Fill="#22C55E" Margin="0,0,6,0" VerticalAlignment="Center">
-                                    <Ellipse.Effect>
-                                        <DropShadowEffect Color="#22C55E" BlurRadius="4" ShadowDepth="0"/>
-                                    </Ellipse.Effect>
-                                </Ellipse>
-                                <TextBlock Text="LIVE" FontSize="10" FontWeight="Bold"
-                                           Foreground="#22C55E" VerticalAlignment="Center"/>
-                            </StackPanel>
-                        </Border>
-                        <TextBlock x:Name="CountText" Text="0 entries"
-                                   FontSize="12" Foreground="#6B7A99" VerticalAlignment="Center"
-                                   Margin="0,0,16,0"/>
-                        <TextBlock x:Name="ErrorCountText" Text="" FontSize="12"
-                                   Foreground="#EF4444" FontWeight="SemiBold"
-                                   VerticalAlignment="Center"/>
-                    </StackPanel>
-
-                    <!-- Right: search + open log file -->
-                    <StackPanel Grid.Column="2" Orientation="Horizontal">
-                        <!-- Search box -->
-                        <Border Background="#111825" BorderBrush="#262628" BorderThickness="1"
-                                CornerRadius="5" Margin="0,0,8,0">
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="" FontSize="11" Foreground="#4A5A78"
-                                           VerticalAlignment="Center" Margin="8,0,4,0"/>
-                                <TextBox x:Name="SearchBox" Width="170" Height="32"
-                                         Background="Transparent" BorderThickness="0"
-                                         Foreground="#A8BBDD" FontSize="12" FontFamily="Segoe UI Variable Text, Segoe UI"
-                                         CaretBrush="#38BDF8" VerticalContentAlignment="Center"
-                                         TextChanged="Search_Changed"
-                                         Padding="0,0,8,0"/>
-                            </StackPanel>
-                        </Border>
-                        <!-- Open log file -->
-                        <Button Content="Open log" Click="OpenLogFile_Click"
-                                Background="#1A2235" Foreground="#A8BBDD" BorderThickness="0"
-                                Padding="12,7" FontSize="11">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border Background="{TemplateBinding Background}" CornerRadius="5"
-                                            Padding="{TemplateBinding Padding}">
-                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <ControlTemplate.Triggers>
-                                        <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter Property="Background" Value="#243050"/>
-                                        </Trigger>
-                                    </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                            </Button.Template>
-                        </Button>
-                    </StackPanel>
-                </Grid>
-
-                <!-- ── Log list ── -->
-                <Border Grid.Row="2" Background="#080A10"
-                        BorderBrush="#181F30" BorderThickness="1" CornerRadius="8">
-                    <ListBox x:Name="LogListBox"
-                             Background="Transparent"
-                             BorderThickness="0"
-                             VirtualizingPanel.IsVirtualizing="True"
-                             VirtualizingPanel.VirtualizationMode="Recycling"
-                             ScrollViewer.HorizontalScrollBarVisibility="Auto"
-                             ScrollViewer.VerticalScrollBarVisibility="Auto"
-                             SelectionMode="Single"
-                             FontFamily="Consolas"
-                             FontSize="11.5">
-                        <ListBox.ItemContainerStyle>
-                            <Style TargetType="ListBoxItem">
-                                <Setter Property="Padding" Value="0"/>
-                                <Setter Property="Margin"  Value="0"/>
-                                <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
-                                <Setter Property="Background" Value="Transparent"/>
-                                <Setter Property="BorderThickness" Value="0"/>
-                                <Style.Triggers>
-                                    <Trigger Property="IsSelected" Value="True">
-                                        <Setter Property="Background" Value="#1A2A44"/>
-                                    </Trigger>
-                                    <Trigger Property="IsMouseOver" Value="True">
-                                        <Setter Property="Background" Value="#111825"/>
-                                    </Trigger>
-                                </Style.Triggers>
-                            </Style>
-                        </ListBox.ItemContainerStyle>
-
-                        <ListBox.ItemTemplate>
-                            <DataTemplate>
-                                <Border x:Name="RowBorder" Background="Transparent"
-                                        BorderThickness="0,0,0,1" BorderBrush="#0D1220"
-                                        Padding="10,4" MinHeight="22">
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="100"/>  <!-- time -->
-                                            <ColumnDefinition Width="62"/>   <!-- level -->
-                                            <ColumnDefinition Width="145"/>  <!-- source -->
-                                            <ColumnDefinition Width="*"/>    <!-- message -->
-                                        </Grid.ColumnDefinitions>
-
-                                        <!-- Timestamp HH:mm:ss.fff -->
-                                        <TextBlock x:Name="TsText" Grid.Column="0"
-                                                   Text="{Binding Timestamp, StringFormat=HH:mm:ss.fff}"
-                                                   Foreground="#374560" VerticalAlignment="Center"/>
-
-                                        <!-- Level badge -->
-                                        <Border x:Name="LevelBadge" Grid.Column="1"
-                                                CornerRadius="3" Padding="6,1"
-                                                VerticalAlignment="Center" HorizontalAlignment="Left"
-                                                Background="#141A28">
-                                            <TextBlock x:Name="LevelText"
-                                                       Text="{Binding Level}"
-                                                       FontSize="10" FontWeight="Bold"
-                                                       Foreground="#4A5A78"/>
-                                        </Border>
-
-                                        <!-- Source -->
-                                        <TextBlock x:Name="SrcText" Grid.Column="2"
-                                                   Text="{Binding Source}"
-                                                   Foreground="#4B6090" VerticalAlignment="Center"
-                                                   TextTrimming="CharacterEllipsis"/>
-
-                                        <!-- Message -->
-                                        <TextBlock x:Name="MsgText" Grid.Column="3"
-                                                   Text="{Binding Message}"
-                                                   Foreground="#8899BB" VerticalAlignment="Center"
-                                                   TextWrapping="NoWrap"
-                                                   TextTrimming="CharacterEllipsis"/>
-                                    </Grid>
-                                </Border>
-
-                                <DataTemplate.Triggers>
-                                    <!-- Warning -->
-                                    <DataTrigger Binding="{Binding Level}" Value="Warning">
-                                        <Setter TargetName="LevelBadge" Property="Background" Value="#2A1E00"/>
-                                        <Setter TargetName="LevelText"  Property="Foreground" Value="#F59E0B"/>
-                                        <Setter TargetName="MsgText"    Property="Foreground" Value="#D4B860"/>
-                                    </DataTrigger>
-                                    <!-- Error -->
-                                    <DataTrigger Binding="{Binding Level}" Value="Error">
-                                        <Setter TargetName="RowBorder"  Property="Background" Value="#160808"/>
-                                        <Setter TargetName="LevelBadge" Property="Background" Value="#3A0808"/>
-                                        <Setter TargetName="LevelText"  Property="Foreground" Value="#EF4444"/>
-                                        <Setter TargetName="MsgText"    Property="Foreground" Value="#E05555"/>
-                                    </DataTrigger>
-                                    <!-- Fatal -->
-                                    <DataTrigger Binding="{Binding Level}" Value="Fatal">
-                                        <Setter TargetName="RowBorder"  Property="Background" Value="#220000"/>
-                                        <Setter TargetName="LevelBadge" Property="Background" Value="#5A0000"/>
-                                        <Setter TargetName="LevelText"  Property="Foreground" Value="#EF4444"/>
-                                        <Setter TargetName="MsgText"    Property="Foreground" Value="#FF4444"/>
-                                        <Setter TargetName="SrcText"    Property="Foreground" Value="#CC5555"/>
-                                    </DataTrigger>
-                                </DataTemplate.Triggers>
-                            </DataTemplate>
-                        </ListBox.ItemTemplate>
-                    </ListBox>
+                <!-- Column names (16 = the row's 4 margin + 12 padding, so they line up) -->
+                <Border Grid.Row="0" Padding="16,10,16,8"
+                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,0,0,1">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="100"/>
+                            <ColumnDefinition Width="100"/>
+                            <ColumnDefinition Width="170"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="Time"    Style="{StaticResource CaptionText}" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                        <TextBlock Grid.Column="1" Text="Level"   Style="{StaticResource CaptionText}" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                        <TextBlock Grid.Column="2" Text="Source"  Style="{StaticResource CaptionText}" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                        <TextBlock Grid.Column="3" Text="Message" Style="{StaticResource CaptionText}" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                    </Grid>
                 </Border>
+
+                <ListBox x:Name="LogListBox" Grid.Row="1"
+                         Background="Transparent"
+                         BorderThickness="0"
+                         Padding="0,4"
+                         VirtualizingPanel.IsVirtualizing="True"
+                         VirtualizingPanel.VirtualizationMode="Recycling"
+                         ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                         ScrollViewer.VerticalScrollBarVisibility="Auto"
+                         SelectionMode="Single"
+                         FontSize="12"
+                         AutomationProperties.Name="Log entries">
+                    <ListBox.ItemContainerStyle>
+                        <Style TargetType="ListBoxItem">
+                            <Setter Property="Background" Value="Transparent"/>
+                            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                            <Setter Property="Template">
+                                <Setter.Value>
+                                    <!-- A Windows list row: a soft fill on hover and when selected. -->
+                                    <ControlTemplate TargetType="ListBoxItem">
+                                        <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                                                CornerRadius="4" Margin="4,1" Padding="12,5">
+                                            <ContentPresenter/>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource HoverBrush}"/>
+                                            </Trigger>
+                                            <Trigger Property="IsSelected" Value="True">
+                                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SubtleSelectedBrush}"/>
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </Setter.Value>
+                            </Setter>
+                        </Style>
+                    </ListBox.ItemContainerStyle>
+
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="100"/>  <!-- time -->
+                                    <ColumnDefinition Width="100"/>  <!-- level -->
+                                    <ColumnDefinition Width="170"/>  <!-- source -->
+                                    <ColumnDefinition Width="*"/>    <!-- message -->
+                                </Grid.ColumnDefinitions>
+
+                                <TextBlock Grid.Column="0"
+                                           Text="{Binding Timestamp, StringFormat=HH:mm:ss.fff}"
+                                           Foreground="{DynamicResource TextSecondaryBrush}"
+                                           VerticalAlignment="Center"/>
+
+                                <!-- Level the Windows way: an icon plus its name, never colour alone -->
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock x:Name="LevelIcon" Text="&#xE946;"
+                                               FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12"
+                                               Foreground="{DynamicResource TextSecondaryBrush}"
+                                               VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                    <TextBlock Text="{Binding Level}"
+                                               Foreground="{DynamicResource TextSecondaryBrush}"
+                                               VerticalAlignment="Center"/>
+                                </StackPanel>
+
+                                <TextBlock Grid.Column="2" Text="{Binding Source}"
+                                           Foreground="{DynamicResource TextSecondaryBrush}"
+                                           TextTrimming="CharacterEllipsis"
+                                           VerticalAlignment="Center" Margin="0,0,12,0"/>
+
+                                <TextBlock Grid.Column="3" Text="{Binding Message}"
+                                           ToolTip="{Binding Message}"
+                                           Foreground="{DynamicResource TextPrimaryBrush}"
+                                           TextWrapping="NoWrap"
+                                           TextTrimming="CharacterEllipsis"
+                                           VerticalAlignment="Center"/>
+                            </Grid>
+
+                            <DataTemplate.Triggers>
+                                <DataTrigger Binding="{Binding Level}" Value="Warning">
+                                    <Setter TargetName="LevelIcon" Property="Text" Value="&#xE7BA;"/>
+                                    <Setter TargetName="LevelIcon" Property="Foreground" Value="{DynamicResource AccentYellowBrush}"/>
+                                </DataTrigger>
+                                <DataTrigger Binding="{Binding Level}" Value="Error">
+                                    <Setter TargetName="LevelIcon" Property="Text" Value="&#xEA39;"/>
+                                    <Setter TargetName="LevelIcon" Property="Foreground" Value="{DynamicResource AccentRedBrush}"/>
+                                </DataTrigger>
+                                <DataTrigger Binding="{Binding Level}" Value="Fatal">
+                                    <Setter TargetName="LevelIcon" Property="Text" Value="&#xEA39;"/>
+                                    <Setter TargetName="LevelIcon" Property="Foreground" Value="{DynamicResource AccentRedBrush}"/>
+                                </DataTrigger>
+                            </DataTemplate.Triggers>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
             </Grid>
+        </Border>
 
-            <!-- ── Footer ── -->
-            <Border Grid.Row="2"
-                    Background="#0B0B0C"
-                    CornerRadius="0,0,12,12"
-                    Padding="20,12">
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
+        <!-- Buttons: one accent button, the rest standard, Close last (Windows dialog order) -->
+        <Grid Grid.Row="6">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
 
-                    <TextBlock Grid.Column="0" VerticalAlignment="Center"
-                               FontSize="11" Foreground="#374560">
-                        Refreshes every <Run Foreground="#38BDF8" FontWeight="SemiBold">2 s</Run>.
-                        Showing last <Run Foreground="#38BDF8" FontWeight="SemiBold">3 000</Run> entries.
-                        Click any row to select · paste into Discord for support.
-                    </TextBlock>
+            <Button x:Name="DiscordButton" Grid.Column="0" Content="Join Discord"
+                    Style="{StaticResource GhostButton}" Padding="16,9"
+                    HorizontalAlignment="Left"
+                    ToolTip="Opens the Systema Discord, where you can paste the report to get help."
+                    Click="Discord_Click"/>
 
-                    <StackPanel Grid.Column="1" Orientation="Horizontal">
-                        <Button x:Name="CopyFullButton" Content="Copy full report"
-                                Click="CopyFullReport_Click"
-                                Background="#1A3A20" Foreground="#22C55E"
-                                BorderThickness="0" Padding="16,9"
-                                FontFamily="Segoe UI Variable Text, Segoe UI"
-                                FontWeight="SemiBold" FontSize="13"
-                                Margin="0,0,8,0">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border Background="{TemplateBinding Background}" CornerRadius="6"
-                                            Padding="{TemplateBinding Padding}">
-                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <ControlTemplate.Triggers>
-                                        <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter Property="Background" Value="#244D2A"/>
-                                        </Trigger>
-                                    </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                            </Button.Template>
-                        </Button>
-                        <Button x:Name="CopyButton" Content="Copy log"
-                                Click="CopyReport_Click"
-                                Background="#0077AA" Foreground="White"
-                                BorderThickness="0" Padding="16,9"
-                                FontFamily="Segoe UI Variable Text, Segoe UI"
-                                FontWeight="SemiBold" FontSize="13"
-                                Margin="0,0,8,0">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border Background="{TemplateBinding Background}" CornerRadius="6"
-                                            Padding="{TemplateBinding Padding}">
-                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <ControlTemplate.Triggers>
-                                        <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter Property="Background" Value="#0099CC"/>
-                                        </Trigger>
-                                    </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                            </Button.Template>
-                        </Button>
-                        <Button x:Name="DiscordButton" Content="Join Discord"
-                                Click="Discord_Click"
-                                Background="#5865F2" Foreground="White"
-                                BorderThickness="0" Padding="14,9"
-                                FontFamily="Segoe UI Variable Text, Segoe UI"
-                                FontWeight="SemiBold" FontSize="13"
-                                Margin="0,0,8,0">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border Background="{TemplateBinding Background}" CornerRadius="6"
-                                            Padding="{TemplateBinding Padding}">
-                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <ControlTemplate.Triggers>
-                                        <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter Property="Background" Value="#6B77F4"/>
-                                        </Trigger>
-                                    </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                            </Button.Template>
-                        </Button>
-                        <Button x:Name="CloseButton" Content="Close"
-                                Click="Close_Click"
-                                Background="#262628" Foreground="#E8EAF0"
-                                BorderThickness="0" Padding="14,9"
-                                FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="13">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border Background="{TemplateBinding Background}" CornerRadius="6"
-                                            Padding="{TemplateBinding Padding}">
-                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <ControlTemplate.Triggers>
-                                        <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter Property="Background" Value="#3A3A3D"/>
-                                        </Trigger>
-                                    </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                            </Button.Template>
-                        </Button>
-                    </StackPanel>
-                </Grid>
-            </Border>
+            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                <Button x:Name="CopyFullButton" Content="Copy full report"
+                        Style="{StaticResource PrimaryButton}" Padding="18,9" Margin="0,0,8,0"
+                        ToolTip="Copies your PC's details, recent errors and warnings, and the last 800 log lines."
+                        Click="CopyFullReport_Click"/>
+                <Button x:Name="CopyButton" Content="Copy log"
+                        Style="{StaticResource GhostButton}" Padding="16,9" Margin="0,0,8,0"
+                        ToolTip="Copies the entries shown above."
+                        Click="CopyReport_Click"/>
+                <Button x:Name="CloseButton" Content="Close"
+                        Style="{StaticResource GhostButton}" Padding="18,9"
+                        IsCancel="True"
+                        Click="Close_Click"/>
+            </StackPanel>
         </Grid>
-    </Border>
+    </Grid>
 </Window>

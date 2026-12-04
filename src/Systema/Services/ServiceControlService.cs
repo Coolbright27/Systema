@@ -428,6 +428,145 @@ public class ServiceControlService
         return GetDefaultStart(serviceName);
     }
 
+    /// <summary>True when Systema recorded this service's original Start before turning it off.</summary>
+    internal static bool HasCapturedDefault(string serviceName)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(ServiceDefaultsKey);
+            return key?.GetValue(serviceName) != null;
+        }
+        catch { return false; }
+    }
+
+    // A service the user switched off themselves on the Services page. Automatic fix-ups (like the
+    // Xbox one below) never undo those; the mark goes when they switch it back on.
+    private const string ServiceUserChoicesKey = @"Software\Systema\ServiceUserChoices";   // HKCU
+
+    private static void MarkUserChoice(string serviceName, bool disabled)
+    {
+        try
+        {
+            if (disabled)
+            {
+                using var key = Registry.CurrentUser.CreateSubKey(ServiceUserChoicesKey, writable: true);
+                key?.SetValue(serviceName, 4, RegistryValueKind.DWord);
+            }
+            else
+            {
+                using var key = Registry.CurrentUser.OpenSubKey(ServiceUserChoicesKey, writable: true);
+                key?.DeleteValue(serviceName, throwOnMissingValue: false);
+            }
+        }
+        catch (Exception ex) { Log.Warn("ServiceControl", $"MarkUserChoice({serviceName}) failed: {ex.Message}"); }
+    }
+
+    internal static bool IsUserChoice(string serviceName)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(ServiceUserChoicesKey);
+            return key?.GetValue(serviceName) != null;
+        }
+        catch { return false; }
+    }
+
+    internal static readonly string[] XboxServiceNames =
+        { "XboxGipSvc", "xbgm", "XblAuthManager", "XblGameSave", "XboxNetApiSvc" };
+
+    /// <summary>
+    /// Puts back the Xbox services Systema disabled while it wrongly thought the PC had no games.
+    /// Before 0.7.374 "games installed" only looked for four launcher folders under C:\Program
+    /// Files, so on PCs with Game Pass, Minecraft or a Steam library on another drive, Service
+    /// cleanup and Auto Pilot disabled Xbox Live sign-in, cloud saves and networking, and those
+    /// games couldn't sign in. Called once games are detected.
+    /// <para>
+    /// Only touches a service that is disabled, that Systema recorded an original for (so Systema
+    /// turned it off), and that the user didn't switch off themselves on the Services page.
+    /// </para>
+    /// </summary>
+    /// <returns>How many services were turned back on.</returns>
+    public int RestoreXboxServicesDisabledForNoGames()
+    {
+        int restored = 0;
+        foreach (var name in XboxServiceNames)
+        {
+            try
+            {
+                using (var readKey = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{name}"))
+                {
+                    if (readKey == null || readKey.GetValue("Start") is not int start || start != 4) continue;
+                }
+                if (!HasCapturedDefault(name) || IsUserChoice(name)) continue;
+
+                int target = ResolveRestoreStart(name);
+                if (SetServiceStart(name, target))
+                {
+                    restored++;
+                    Log.Info("ServiceControl", $"Games found: turned '{name}' back on (Start={target}); Systema had disabled it when it thought there were none");
+                }
+            }
+            catch (Exception ex) { Log.Warn("ServiceControl", $"Restoring Xbox service '{name}' failed: {ex.Message}"); }
+        }
+        if (restored > 0) InvalidateCache();
+        return restored;
+    }
+
+    /// <summary>
+    /// Uninstall: puts back every service Systema disabled and recorded an original for (Service
+    /// cleanup, Auto Pilot, No Telemetry Pro, the Services page, the Xbox set), while it is still
+    /// disabled. One someone has turned back on since is left as it is. Every record is used up
+    /// either way, since uninstall deletes them next.
+    /// </summary>
+    /// <returns>How many services were put back.</returns>
+    public int RestoreAllCapturedServices()
+    {
+        string[] names;
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(ServiceDefaultsKey);
+            names = key?.GetValueNames() ?? Array.Empty<string>();
+        }
+        catch { return 0; }
+
+        int restored = 0;
+        foreach (var name in names)
+        {
+            try
+            {
+                int? start;
+                using (var readKey = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{name}"))
+                    start = readKey?.GetValue("Start") as int?;
+                int target = ResolveRestoreStart(name);   // reads the record and drops it
+                // Still Systema's: Manual (what Service cleanup sets now) or Disabled (older
+                // versions, No Telemetry Pro, the Services page). Uninstalled since, or set to
+                // Automatic by someone since, is left alone; so is one already back to its original.
+                if (start is not (3 or 4) || start == target) continue;
+                if (SetServiceStart(name, target))
+                {
+                    restored++;
+                    Log.Info("ServiceControl", $"Uninstall: '{name}' put back to Start={target}");
+                }
+            }
+            catch (Exception ex) { Log.Warn("ServiceControl", $"Uninstall: restoring '{name}' failed: {ex.Message}"); }
+        }
+        if (restored > 0) InvalidateCache();
+        return restored;
+    }
+
+    /// <summary>Writes a service's Start value: registry first, sc.exe for keys TrustedInstaller owns.</summary>
+    private static bool SetServiceStart(string name, int start)
+    {
+        try
+        {
+            using var writeKey = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{name}", writable: true);
+            if (writeKey != null) { writeKey.SetValue("Start", start, RegistryValueKind.DWord); return true; }
+        }
+        catch (UnauthorizedAccessException)       { /* fall through to sc.exe */ }
+        catch (System.Security.SecurityException) { /* fall through to sc.exe */ }
+        return SetStartTypeViaSc(name, StartModeArg(start));
+    }
+
     // ── Service state changes ─────────────────────────────────────────────────
 
     /// <summary>
@@ -511,6 +650,7 @@ public class ServiceControlService
                     return TweakResult.Fail($"Cannot open registry key for {serviceName} — access denied or service not found.");
                 if (key.GetValue("Start") is int cur && cur != 4) CaptureServiceDefault(serviceName, cur);   // remember it for restore
                 key.SetValue("Start", 4, RegistryValueKind.DWord);
+                MarkUserChoice(serviceName, disabled: true);   // the user's own pick: no automatic fix-up undoes it
                 InvalidateCache();
                 Log.Info("ServiceControl", $"Service disabled: {serviceName}");
                 Log.LogChange("Service Disabled", serviceName);
@@ -537,6 +677,7 @@ public class ServiceControlService
                 if (key == null)
                     return TweakResult.Fail($"Cannot open registry key for {serviceName} — access denied or service not found.");
                 key.SetValue("Start", 3, RegistryValueKind.DWord);
+                MarkUserChoice(serviceName, disabled: false);
                 InvalidateCache();
                 Log.LogChange("Service Set Manual", serviceName);
                 return TweakResult.Ok($"{serviceName} set to Manual.");
@@ -556,6 +697,7 @@ public class ServiceControlService
                 if (key == null)
                     return TweakResult.Fail($"Cannot open registry key for {serviceName} — access denied or service not found.");
                 key.SetValue("Start", ResolveRestoreStart(serviceName), RegistryValueKind.DWord);   // captured original, else Windows default
+                MarkUserChoice(serviceName, disabled: false);
                 InvalidateCache();
                 Log.Info("ServiceControl", $"Service re-enabled: {serviceName}");
                 Log.LogChange("Service Re-enabled", serviceName);
@@ -570,7 +712,9 @@ public class ServiceControlService
     /// <summary>
     /// Disables all DiagTrack / dmwappushservice / WAP-related telemetry services and tasks.
     /// </summary>
-    public Task<TweakResult> DisableAllTelemetryServicesAsync()
+    /// <param name="markAlreadyOff">No Telemetry Pro's first apply: a service already Disabled now
+    /// is the user's (or their organization's) choice and stays off when it's turned off again.</param>
+    public Task<TweakResult> DisableAllTelemetryServicesAsync(bool markAlreadyOff = false)
     {
         // Uses a large-stack thread: DisableTelemetryTasks() spawns schtasks.exe via Process.Start(),
         // which can trigger AV/EDR hooks that overflow a 1 MB threadpool stack.
@@ -598,8 +742,13 @@ public class ServiceControlService
                     {
                         // Capture the real value first. Restore used to write a hardcoded default,
                         // which meant a user who had already disabled DiagTrack got it switched
-                        // back to Automatic the first time they toggled No Telemetry Pro off.
-                        if (key.GetValue("Start") is int cur && cur != 4) CaptureServiceDefault(svcName, cur);
+                        // back to Automatic the first time they toggled No Telemetry Pro off. A
+                        // capture only holds Automatic or Manual, so already-off is marked apart.
+                        if (key.GetValue("Start") is int cur)
+                        {
+                            if (cur != 4) CaptureServiceDefault(svcName, cur);
+                            else if (markAlreadyOff && !HasCapturedDefault(svcName)) MarkAlreadyOff(svcName);
+                        }
                         key.SetValue("Start", 4, RegistryValueKind.DWord);
                     }
                     else
@@ -643,107 +792,197 @@ public class ServiceControlService
         return TweakResult.Ok($"{telemetryResult.Message} {svcResult.Message}");
     }
 
-    /// <summary>Disables every "Recommended" background service for this PC. NO telemetry — that's the
-    /// dedicated No Telemetry Pro toggle's job now. This is what the Service Cleanup toggle runs. BITS
-    /// stays untouched (Windows Update needs it) since it isn't marked Recommended.</summary>
+    /// <summary>
+    /// The start type Service cleanup gives a service: Manual (3), so it starts only when something
+    /// needs it, which is what the cleanup has always said it does. Disabled (4) only for the few
+    /// Windows itself ships disabled (Remote Registry, Routing and Remote Access, Net.Tcp Port
+    /// Sharing): Manual would make those MORE available than Windows' own default.
+    /// <para>
+    /// It used to set Disabled for everything, and a disabled service can't start at all, even
+    /// when something needs it: on other people's PCs that broke scanning on all-in-one printers,
+    /// the touch keyboard, emoji panel and IME input, Mobile Hotspot, Hyper-V and WSL networking,
+    /// Cast to a TV, network discovery, Find my device, built-in LTE and Phone Link calls. Manual
+    /// keeps every one of those working on demand, with nothing starting at boot.
+    /// </para>
+    /// </summary>
+    internal static int CleanupTarget(string serviceName) => GetDefaultStart(serviceName) == 4 ? 4 : 3;
+
+    /// <summary>Sets every "Recommended" background service for this PC to start only when needed
+    /// (see <see cref="CleanupTarget"/>). NO telemetry — that's the dedicated No Telemetry Pro
+    /// toggle's job now. This is what the Service Cleanup toggle runs. BITS stays untouched
+    /// (Windows Update needs it) since it isn't marked Recommended.
+    /// <para>What happens to each service is decided by <see cref="ServiceCleanupRules"/>; this
+    /// only gathers the facts and does what they say.</para></summary>
     public async Task<TweakResult> DisableRecommendedServicesAsync(bool gamesInstalled)
     {
-        int disabled = 0, alreadyOff = 0, failed = 0;
-        var skipped = new List<string>();
+        int manual = 0, disabled = 0, leftAlone = 0, failed = 0;
+        var refused = new List<string>();   // display names Windows wouldn't let change
 
         await Task.Run(() =>
         {
-            foreach (var (name, _, _, _) in OptimizableServices)
+            var noTelemetryProKeepsOff = NoTelemetryProKeepsOff();
+            foreach (var (name, display, _, _) in OptimizableServices)
             {
                 if (!ComputeRecommended(name, gamesInstalled)) continue;
 
-                // Skip if already disabled; otherwise remember its real Start so OFF restores it exactly.
+                int? start;
+                try { start = ReadStart(name); }
+                catch { continue; }
+                if (start == null) continue;                       // not on this PC
+
+                var facts    = FactsFor(name, start.Value, noTelemetryProKeepsOff);
+                var decision = ServiceCleanupRules.DecideCleanup(facts);
                 try
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(
-                        $@"SYSTEM\CurrentControlSet\Services\{name}");
-                    if (key == null) { skipped.Add(name); continue; }
-                    int cur = (int?)key.GetValue("Start") ?? 3;
-                    if (cur == 4) { alreadyOff++; continue; }
-                    CaptureServiceDefault(name, cur);
-                }
-                catch
-                {
-                    skipped.Add(name);
-                    continue;
-                }
-
-                try
-                {
-                    using var svc = new ServiceController(name);
-                    if (svc.Status == ServiceControllerStatus.Running)
+                    switch (decision.Action)
                     {
-                        try { svc.Stop(); PollForStatus(svc, ServiceControllerStatus.Stopped, 5); }
-                        // A protected / dependent service that won't stop is fine —
-                        // the registry write below still flips Start=4 so it stays
-                        // off on next boot. Log at Info to keep diagnostic reports tidy.
-                        catch (Exception ex) { Log.Info("ServiceControl", $"Stop({name}) skipped (service likely protected): {ex.Message}"); }
+                        case CleanupAction.Change:
+                            CaptureServiceDefault(name, facts.Start);   // how it started, so the undo puts exactly that back
+                            if (!SetServiceStart(name, facts.Target))
+                            {
+                                // Remembered with how it starts now, so the rules leave it alone
+                                // instead of keeping the cleanup "to do" forever (audit #37).
+                                MarkRefused(name, facts.Start);
+                                refused.Add(display);
+                                Log.Warn("ServiceControl", $"Service cleanup: Windows wouldn't let '{name}' change (Start={facts.Start}); left as it is");
+                                break;
+                            }
+                            ClearRefused(name);
+                            if (facts.Target == 4) disabled++; else manual++;
+                            // Running only because it started with Windows. Nothing else is ever
+                            // stopped: a Manual service that's running is in use right now.
+                            StopIfRunning(name);
+                            Log.Info("ServiceControl", $"Service cleanup: '{name}' ({decision.Rule}) now Start={facts.Target}");
+                            break;
+
+                        case CleanupAction.BackToManual:
+                            if (!SetServiceStart(name, 3)) { failed++; break; }
+                            manual++;
+                            Log.Info("ServiceControl", $"Service cleanup: '{name}' ({decision.Rule}) back to Manual, so it starts when something needs it");
+                            break;
+
+                        default:
+                            leftAlone++;
+                            break;
                     }
-
-                    // Try direct registry write first (fastest path), then fall back to
-                    // sc.exe for TrustedInstaller-protected service keys (DPS, TrkWks,
-                    // WdiServiceHost, etc.) where registry writes return "access denied"
-                    // even with admin token — the SCM handles those internally.
-                    bool ok = false;
-                    try
-                    {
-                        using var key = Registry.LocalMachine.OpenSubKey(
-                            $@"SYSTEM\CurrentControlSet\Services\{name}", writable: true);
-                        if (key != null)
-                        {
-                            key.SetValue("Start", 4, RegistryValueKind.DWord);
-                            ok = true;
-                        }
-                    }
-                    catch (UnauthorizedAccessException) { /* fall through to sc.exe */ }
-                    catch (System.Security.SecurityException) { /* fall through to sc.exe */ }
-
-                    if (!ok)
-                        ok = SetStartTypeViaSc(name, "disabled");
-
-                    if (ok) disabled++; else failed++;
-                }
-                catch (InvalidOperationException)
-                {
-                    // Service not installed on this PC — silent skip.
-                    skipped.Add(name);
                 }
                 catch (Exception ex)
                 {
-                    Log.Warn("ServiceControl", $"DisablePrivacy: {name} failed: {ex.Message}");
-                    // Last-resort: try sc.exe even when something else threw.
-                    if (SetStartTypeViaSc(name, "disabled")) disabled++; else failed++;
+                    Log.Warn("ServiceControl", $"Service cleanup: {name} failed: {ex.Message}");
+                    failed++;
                 }
             }
         });
 
         InvalidateCache();
 
-        var msg = $"Background services: {disabled} disabled" +
-                  (alreadyOff > 0 ? $", {alreadyOff} already off" : string.Empty) +
-                  (failed > 0    ? $", {failed} failed"           : string.Empty) + ".";
+        var msg = $"Background services: {manual} now start only when needed" +
+                  (disabled  > 0 ? $", {disabled} turned off"        : string.Empty) +
+                  (leftAlone > 0 ? $", {leftAlone} left as they are"  : string.Empty) +
+                  (failed    > 0 ? $", {failed} couldn't be changed" : string.Empty) + "." +
+                  (refused.Count > 0
+                      ? $" Windows wouldn't let {string.Join(", ", refused)} change, so {(refused.Count == 1 ? "it stays" : "they stay")} as {(refused.Count == 1 ? "it is" : "they are")}."
+                      : string.Empty);
         return TweakResult.Ok(msg);
     }
 
+    // ── Services Windows won't let the cleanup change ─────────────────────────
+    // Value name = service, value = its Start value when Windows refused (Core/ServiceCleanupRules.cs,
+    // "Windows won't let it change"). Cleared once a change goes through.
+    private const string ServiceRefusalsKey = @"Software\Systema\ServiceRefusals";   // HKCU
+
+    private static void MarkRefused(string serviceName, int start)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(ServiceRefusalsKey, writable: true);
+            key?.SetValue(serviceName, start, RegistryValueKind.DWord);
+        }
+        catch (Exception ex) { Log.Warn("ServiceControl", $"MarkRefused({serviceName}) failed: {ex.Message}"); }
+    }
+
+    private static void ClearRefused(string serviceName)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(ServiceRefusalsKey, writable: true);
+            key?.DeleteValue(serviceName, throwOnMissingValue: false);
+        }
+        catch { /* nothing recorded */ }
+    }
+
+    private static int? RefusedAt(string serviceName)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(ServiceRefusalsKey);
+            return key?.GetValue(serviceName) as int?;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>A service's Start value, null when it isn't installed, -1 when it has none.</summary>
+    private static int? ReadStart(string name)
+    {
+        using var key = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{name}");
+        if (key == null) return null;
+        return key.GetValue("Start") as int? ?? -1;
+    }
+
+    /// <summary>Everything <see cref="ServiceCleanupRules"/> decides on, for one service.</summary>
+    private static ServiceFacts FactsFor(string name, int start, Func<string, bool> noTelemetryProKeepsOff) => new(
+        Start:              start,
+        Target:             CleanupTarget(name),
+        NoTelemetryProOwns: noTelemetryProKeepsOff(name),
+        Recorded:           HasCapturedDefault(name),
+        UsersChoice:        IsUserChoice(name),
+        RefusedAt:          RefusedAt(name));
+
     /// <summary>
-    /// Checks whether every "Recommended" service for this PC is currently disabled.
+    /// Which services No Telemetry Pro keeps Disabled while it's on (none while it's off): its
+    /// telemetry services, its extra list, and Intel's System Usage Report service under whatever
+    /// platform suffix it has (as <see cref="EffectiveExtraTelemetryServices"/> finds them). A name
+    /// check, not a scan of every service, so the checklist and the Services page can ask it.
+    /// </summary>
+    private static Func<string, bool> NoTelemetryProKeepsOff()
+    {
+        bool on;
+        try { on = new SettingsService().NoTelemetryProEnabled; }
+        catch { on = false; }
+        if (!on) return _ => false;
+        return name => TelemetryServices.Contains(name, StringComparer.OrdinalIgnoreCase)
+                    || ExtraTelemetryServices.Contains(name, StringComparer.OrdinalIgnoreCase)
+                    || name.StartsWith(UsageReportServicePrefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Stops a running service, best effort. A protected or depended-on one that won't stop
+    /// is fine: its start type is what keeps it from starting at boot.</summary>
+    private static void StopIfRunning(string name)
+    {
+        try
+        {
+            using var svc = new ServiceController(name);
+            if (svc.Status != ServiceControllerStatus.Running) return;
+            svc.Stop();
+            PollForStatus(svc, ServiceControllerStatus.Stopped, 5);
+        }
+        catch (Exception ex) { Log.Info("ServiceControl", $"Stop({name}) skipped (service likely protected or needed): {ex.Message}"); }
+    }
+
+    /// <summary>
+    /// Checks whether Service cleanup is done for this PC: nothing left that its rules would change.
     /// Used by the Dashboard checklist to show the merged Privacy &amp; Background
     /// Services item as Done / Pending. Counts already-not-installed services as
-    /// disabled (nothing to do) so a cloud / Pro / N edition PC doesn't get stuck
+    /// done (nothing to do) so a cloud / Pro / N edition PC doesn't get stuck
     /// in Pending forever.
     /// </summary>
     public bool AreAllRecommendedDisabled(bool gamesInstalled)
         => GetRemainingRecommendedServices(gamesInstalled).Count == 0;
 
     /// <summary>
-    /// Returns the display names of every Recommended service for this PC that is
-    /// NOT currently disabled (Start != 4). Used by both the Dashboard checklist
-    /// detail line ("still running: X, Y") AND the merged Privacy toggle's status
+    /// Returns the display names of every Recommended service for this PC that
+    /// <see cref="ServiceCleanupRules"/> would still change. Used by both the Dashboard checklist
+    /// detail line AND the merged Privacy toggle's status
     /// text so they can never disagree — earlier versions had two independent
     /// snapshots and the toggle could show APPLIED while the dashboard still
     /// flagged Pending because their <c>gamesInstalled</c> arguments came from
@@ -752,17 +991,20 @@ public class ServiceControlService
     public List<string> GetRemainingRecommendedServices(bool gamesInstalled)
     {
         var remaining = new List<string>();
+        var noTelemetryProKeepsOff = NoTelemetryProKeepsOff();
         foreach (var (name, display, _, _) in OptimizableServices)
         {
             if (!ComputeRecommended(name, gamesInstalled)) continue;
 
             try
             {
-                using var key = Registry.LocalMachine.OpenSubKey(
-                    $@"SYSTEM\CurrentControlSet\Services\{name}");
-                if (key == null) continue; // service not installed — treat as done
-                int start = (int?)key.GetValue("Start") ?? 2;
-                if (start != 4) remaining.Add(display);
+                int? start = ReadStart(name);
+                if (start == null) continue; // service not installed — treat as done
+                // Done when the cleanup rules have nothing left to change: what the cleanup does,
+                // this list, the switch on the Services page and Auto Pilot can never disagree.
+                if (ServiceCleanupRules.DecideCleanup(FactsFor(name, start.Value, noTelemetryProKeepsOff)).Action
+                        != CleanupAction.Leave)
+                    remaining.Add(display);
             }
             catch (Exception ex)
             {
@@ -784,14 +1026,80 @@ public class ServiceControlService
                 {
                     using var key = Registry.LocalMachine.OpenSubKey(
                         $@"SYSTEM\CurrentControlSet\Services\{svcName}", true);
-                    // The captured original if we have one, else the documented Windows default.
-                    // Never a blanket Auto: that re-enabled telemetry the user had already turned off.
-                    key?.SetValue("Start", ResolveRestoreStart(svcName), RegistryValueKind.DWord);
+                    if (key != null) RestoreTelemetryService(svcName, key);
                 }
                 catch (Exception ex) { Log.Warn("ServiceControl", $"Could not restore telemetry service '{svcName}': {ex.Message}"); }
             }
             return TweakResult.Ok("Telemetry services restored.");
         });
+    }
+
+    // ── Telemetry services that were already off ─────────────────────────────
+    // A telemetry service already Disabled before No Telemetry Pro first turned it off is the user's
+    // (or their organization's) choice. The capture holds only Automatic or Manual (an older build's
+    // captured Disabled can't be told apart from its own), so it's marked apart, in PolicyDefaults.
+
+    private static string AlreadyOffName(string service) => $@"ServiceAlreadyOff\{service}";
+
+    private static void MarkAlreadyOff(string service)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(SystemStabilityService.PolicyOriginalsKey, writable: true);
+            if (key.GetValue(AlreadyOffName(service)) == null)
+                key.SetValue(AlreadyOffName(service), 1, RegistryValueKind.DWord);
+        }
+        catch (Exception ex) { Log.Warn("ServiceControl", $"MarkAlreadyOff({service}) failed: {ex.Message}"); }
+    }
+
+    /// <summary>True when the service was off before No Telemetry Pro: marked so, or (vendor
+    /// collectors, whose capture kept a Disabled) captured as Disabled. Drops the mark.</summary>
+    private static bool TakeOffBefore(string service)
+    {
+        bool marked = false, capturedOff = false;
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(SystemStabilityService.PolicyOriginalsKey, writable: true);
+            if (key?.GetValue(AlreadyOffName(service)) != null)
+            {
+                marked = true;
+                key.DeleteValue(AlreadyOffName(service), throwOnMissingValue: false);
+            }
+        }
+        catch (Exception ex) { Log.Warn("ServiceControl", $"TakeOffBefore({service}) failed: {ex.Message}"); }
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(ServiceDefaultsKey);
+            capturedOff = key?.GetValue(service) is int saved && saved == 4;
+        }
+        catch { }
+        return marked || capturedOff;
+    }
+
+    private static void ForgetServiceDefault(string service)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(ServiceDefaultsKey, writable: true);
+            key?.DeleteValue(service, throwOnMissingValue: false);
+        }
+        catch { }
+    }
+
+    /// <summary>One telemetry service on the way out; Core/TelemetryServiceRestoreRules.cs decides.</summary>
+    private static void RestoreTelemetryService(string name, RegistryKey key)
+    {
+        var decision = TelemetryServiceRestoreRules.Decide(new TelemetryServiceFacts(
+            StillOff:                key.GetValue("Start") is int start && start == 4,
+            OffBeforeNoTelemetryPro: TakeOffBefore(name)));
+
+        if (decision.Action == TelemetryServiceAction.PutBack)
+            key.SetValue("Start", ResolveRestoreStart(name), RegistryValueKind.DWord);   // captured, else Windows' default
+        else
+            ForgetServiceDefault(name);   // nothing to put back: the record is spent
+
+        if (decision.Action != TelemetryServiceAction.PutBack)
+            Log.Info("ServiceControl", $"Telemetry service '{name}' left {(decision.Action == TelemetryServiceAction.KeepOff ? "off" : "as it is")} ({decision.Rule}).");
     }
 
     /// <summary>
@@ -810,57 +1118,40 @@ public class ServiceControlService
         return TweakResult.Ok($"{telemetryResult.Message} {svcResult.Message}");
     }
 
-    /// <summary>Restores every previously-disabled Recommended service to Manual. No telemetry — the No
-    /// Telemetry Pro toggle owns that. This is what the Service Cleanup toggle runs when flipped off.</summary>
+    /// <summary>Puts every Recommended service the cleanup changed back to how it was. No telemetry —
+    /// the No Telemetry Pro toggle owns that. This is what the Service Cleanup toggle runs when
+    /// flipped off. What happens to each service is decided by <see cref="ServiceCleanupRules"/>.</summary>
     public async Task<TweakResult> RestoreRecommendedServicesAsync(bool gamesInstalled)
     {
         int restored = 0, skipped = 0;
 
         await Task.Run(() =>
         {
+            var noTelemetryProKeepsOff = NoTelemetryProKeepsOff();
             foreach (var (name, _, _, _) in OptimizableServices)
             {
                 if (!ComputeRecommended(name, gamesInstalled)) continue;
 
-                // Read current state first (read-only access, never throws on locked keys).
-                int currentStart;
-                try
-                {
-                    using var readKey = Registry.LocalMachine.OpenSubKey(
-                        $@"SYSTEM\CurrentControlSet\Services\{name}");
-                    if (readKey == null) { skipped++; continue; }
-                    currentStart = (int?)readKey.GetValue("Start") ?? 3;
-                }
+                int? start;
+                try { start = ReadStart(name); }
                 catch { skipped++; continue; }
+                if (start == null) { skipped++; continue; }        // not on this PC
 
-                if (currentStart != 4) { skipped++; continue; } // already not disabled
+                // The captured original, else the documented Windows default: NOT a blanket Manual,
+                // since some services default to Automatic. Reading it uses the record up, so the
+                // rules only read it once they've decided the service is still Systema's.
+                var original = new Lazy<int>(() => ResolveRestoreStart(name));
+                var decision = ServiceCleanupRules.DecideUndo(FactsFor(name, start.Value, noTelemetryProKeepsOff), original);
+                if (decision.Action != UndoAction.PutBack) { skipped++; continue; }
 
-                // Restore to the captured original (or the documented Windows default) — NOT a blanket
-                // Manual. Some services default to Automatic, and a few ship Disabled.
-                int target = ResolveRestoreStart(name);
-                bool ok = false;
-                try
-                {
-                    using var writeKey = Registry.LocalMachine.OpenSubKey(
-                        $@"SYSTEM\CurrentControlSet\Services\{name}", writable: true);
-                    if (writeKey != null)
-                    {
-                        writeKey.SetValue("Start", target, RegistryValueKind.DWord);
-                        ok = true;
-                    }
-                }
-                catch (UnauthorizedAccessException)   { /* fall through to sc.exe */ }
-                catch (System.Security.SecurityException) { /* fall through to sc.exe */ }
-
-                if (!ok) ok = SetStartTypeViaSc(name, StartModeArg(target));
-                if (ok) restored++; else skipped++;
+                if (SetServiceStart(name, original.Value)) restored++; else skipped++;
             }
         });
 
         InvalidateCache();
 
         return TweakResult.Ok(
-            $"Background services: {restored} restored to Manual" +
+            $"Background services: {restored} back to how they were" +
             (skipped > 0 ? $", {skipped} left unchanged" : string.Empty) + ".");
     }
 
@@ -999,8 +1290,8 @@ public class ServiceControlService
 
     // ── No Telemetry Pro: the registry-policy layer (tells Windows not to collect) ─
     // On top of the telemetry SERVICES + TASKS above, this sets the documented data-collection
-    // policies to their off state. Reversible: toggling off deletes what we set so Windows returns
-    // to its defaults. HKLM policy paths need admin (we run elevated); HKCU values are per-user.
+    // policies to their off state. Reversible: toggling off puts back what each value was before
+    // (see TelemetryValues below). HKLM policy paths need admin (we run elevated); HKCU values are per-user.
     private static readonly (bool Hklm, string Path, string Name, int Off)[] TelemetryRegistry =
     {
         (true,  @"SOFTWARE\Policies\Microsoft\Windows\DataCollection",                "AllowTelemetry",                 0),
@@ -1071,26 +1362,58 @@ public class ServiceControlService
         (false, @"SOFTWARE\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy",    "HasAccepted",                    0),
     };
 
-    private static void SetTelemetryRegistry(bool off)
+    // Each policy value as a recorded value: the first time No Telemetry Pro writes one it keeps what
+    // was there (or that nothing was) in PolicyDefaults, and turning it off puts exactly that back
+    // (SystemStabilityService.PlanRestore). Turning it off used to delete every one, wiping policies an
+    // organization (or the user) had set before. A value changed since is left alone; with no record
+    // (an older version set it), it's removed, which is Windows' default and what every version did.
+    private static readonly SystemStabilityService.TweakValue[] TelemetryValues =
+        TelemetryRegistry.Select(t => new SystemStabilityService.TweakValue(
+            t.Hklm ? SystemStabilityService.Hive.LocalMachine : SystemStabilityService.Hive.CurrentUser,
+            t.Path, t.Name, t.Off, RegistryValueKind.DWord, WindowsDefault: null)).ToArray();
+
+    /// <summary>The policy values No Telemetry Pro manages (tests read the list).</summary>
+    internal static IReadOnlyList<SystemStabilityService.TweakValue> TelemetryValuesForTests => TelemetryValues;
+
+    /// <summary>Writes the off policies, recording each original first (the first record wins).
+    /// <paramref name="wasOn"/>: No Telemetry Pro was already on before this apply.</summary>
+    private static void ApplyTelemetryRegistry(bool wasOn)
     {
-        foreach (var (hklm, path, name, offVal) in TelemetryRegistry)
+        // Is a value already in its off state Systema's own, from an older version that kept no
+        // records (Core/FeatureOriginalsRules.cs)? Then it's recorded as unknown, and Windows'
+        // default goes back for it later, as before.
+        var  known     = SystemStabilityService.FeatureOriginals(SystemStabilityService.PolicyOriginalsKey, TelemetryValues, wasOn);
+        bool upgrading = known.State == FeatureOriginalsState.OlderVersionSetIt;
+
+        foreach (var v in TelemetryValues)
         {
             try
             {
-                var root = hklm ? Registry.LocalMachine : Registry.CurrentUser;
-                if (off)
-                {
-                    using var key = root.CreateSubKey(path, writable: true);
-                    key?.SetValue(name, offVal, RegistryValueKind.DWord);
-                }
-                else
-                {
-                    using var key = root.OpenSubKey(path, writable: true);
-                    key?.DeleteValue(name, throwOnMissingValue: false);   // back to Windows default
-                }
+                SystemStabilityService.RecordOriginalIn(SystemStabilityService.PolicyOriginalsKey, v, upgrading);
+                SystemStabilityService.WriteValue(v, v.Value, v.Kind);
             }
-            catch (Exception ex) { Log.Warn("ServiceControl", $"Telemetry policy {(off ? "set" : "clear")} {path}\\{name} failed: {ex.Message}"); }
+            catch (Exception ex) { Log.Warn("ServiceControl", $"Telemetry policy set {v.Path}\\{v.Name} failed: {ex.Message}"); }
         }
+    }
+
+    /// <summary>Puts each policy value back to what it was before No Telemetry Pro.</summary>
+    private static void RestoreTelemetryRegistry(bool wasOn)
+    {
+        var known = SystemStabilityService.FeatureOriginals(SystemStabilityService.PolicyOriginalsKey, TelemetryValues, wasOn);
+        if (known.State == FeatureOriginalsState.NeverChanged)
+        {
+            Log.Info("ServiceControl", $"No Telemetry Pro policies left as they are ({known.Rule})");
+            return;
+        }
+
+        var outcomes = new List<SystemStabilityService.RestoreOutcome>();
+        foreach (var v in TelemetryValues)
+        {
+            try { outcomes.Add(SystemStabilityService.RestoreValueIn(SystemStabilityService.PolicyOriginalsKey, v)); }
+            catch (Exception ex) { Log.Warn("ServiceControl", $"Telemetry policy restore {v.Path}\\{v.Name} failed: {ex.Message}"); }
+        }
+        Log.Info("ServiceControl", "No Telemetry Pro policies: " +
+            string.Join(", ", outcomes.GroupBy(o => o).Select(g => $"{g.Count()} {SystemStabilityService.Describe(g.Key)}")));
     }
 
     /// <summary>True when the telemetry data-collection policy is set to off (AllowTelemetry = 0).</summary>
@@ -1173,6 +1496,8 @@ public class ServiceControlService
     /// suffix is an Intel platform codename (QUEENCREEK on this hardware) and differs across
     /// machines, so matching the literal name alone would silently miss it on other Intel PCs.
     /// </summary>
+    private const string UsageReportServicePrefix = "SystemUsageReportSvc";
+
     private static IEnumerable<string> EffectiveExtraTelemetryServices()
     {
         var names = new HashSet<string>(ExtraTelemetryServices, StringComparer.OrdinalIgnoreCase);
@@ -1182,7 +1507,7 @@ public class ServiceControlService
             {
                 try
                 {
-                    if (sc.ServiceName.StartsWith("SystemUsageReportSvc", StringComparison.OrdinalIgnoreCase))
+                    if (sc.ServiceName.StartsWith(UsageReportServicePrefix, StringComparison.OrdinalIgnoreCase))
                         names.Add(sc.ServiceName);
                 }
                 finally { sc.Dispose(); }
@@ -1192,7 +1517,7 @@ public class ServiceControlService
         return names;
     }
 
-    private static void SetExtraTelemetryServices(bool disable)
+    private static void SetExtraTelemetryServices(bool disable, bool markAlreadyOff)
     {
         foreach (var name in EffectiveExtraTelemetryServices())
         {
@@ -1214,14 +1539,18 @@ public class ServiceControlService
                 if (disable)
                 {
                     // Record what it was BEFORE overwriting, so toggling off puts back the real
-                    // value instead of a flat Manual. Several of these ship as Automatic.
+                    // value instead of a flat Manual. Several of these ship as Automatic. One
+                    // already off is marked so (on No Telemetry Pro's first apply), and stays off.
                     if (key.GetValue("Start") is int current)
-                        CaptureServiceDefault(name, current);
+                    {
+                        if (current != 4) CaptureServiceDefault(name, current);
+                        else if (markAlreadyOff && !HasCapturedDefault(name)) MarkAlreadyOff(name);
+                    }
                     key.SetValue("Start", 4, RegistryValueKind.DWord);
                 }
                 else
                 {
-                    key.SetValue("Start", ResolveRestoreStart(name), RegistryValueKind.DWord);
+                    RestoreTelemetryService(name, key);
                 }
             }
             catch (Exception ex) { Log.Warn("ServiceControl", $"{(disable ? "Disable" : "Restore")} service '{name}' failed: {ex.Message}"); }
@@ -1272,6 +1601,11 @@ public class ServiceControlService
     /// reversible; deliberately does NOT touch the hosts file or Windows Update/security channels.</summary>
     public async Task<TweakResult> SetNoTelemetryProAsync(bool on)
     {
+        // Whether it was already on, read before the intent below is written: on a first apply a
+        // value or service already in the off state is the user's own, on a re-apply it's ours.
+        bool wasOn = false;
+        try { wasOn = new SettingsService().NoTelemetryProEnabled; } catch { }
+
         // Record the intent BEFORE doing the work, so a crash midway still leaves startup able to
         // finish the job rather than silently leaving telemetry half-on.
         try { new SettingsService().NoTelemetryProEnabled = on; }
@@ -1279,9 +1613,9 @@ public class ServiceControlService
 
         if (on)
         {
-            SetTelemetryRegistry(off: true);
-            await DisableAllTelemetryServicesAsync();   // DiagTrack + dmwappushservice + tasks
-            await RunOnLargeStackAsync(() => { SetExtraTelemetryServices(disable: true); return true; });
+            ApplyTelemetryRegistry(wasOn);
+            await DisableAllTelemetryServicesAsync(markAlreadyOff: !wasOn);   // DiagTrack + dmwappushservice + tasks
+            await RunOnLargeStackAsync(() => { SetExtraTelemetryServices(disable: true, markAlreadyOff: !wasOn); return true; });
             InvalidateCache();
             Log.LogChange("No Telemetry Pro", "on");
             string level = IsFullTelemetryOffEdition()
@@ -1290,12 +1624,12 @@ public class ServiceControlService
             return TweakResult.Ok($"No Telemetry Pro on. Policies, telemetry services, error reporting, and scheduled tasks are all off. {level} Restart to fully apply.");
         }
 
-        SetTelemetryRegistry(off: false);               // delete the policy values (back to default)
-        await RestoreTelemetryServicesAsync();          // DiagTrack/dmwappush back to Auto
-        await RunOnLargeStackAsync(() => { SetExtraTelemetryServices(disable: false); SetTelemetryTasks(disable: false); return true; });
+        RestoreTelemetryRegistry(wasOn);                // each policy back to what it was before
+        await RestoreTelemetryServicesAsync();          // Core/TelemetryServiceRestoreRules.cs per service
+        await RunOnLargeStackAsync(() => { SetExtraTelemetryServices(disable: false, markAlreadyOff: false); SetTelemetryTasks(disable: false); return true; });
         InvalidateCache();
         Log.LogChange("No Telemetry Pro", "off");
-        return TweakResult.Ok("No Telemetry Pro off. Telemetry policies, services, error reporting, and scheduled tasks restored to Windows defaults.");
+        return TweakResult.Ok("No Telemetry Pro off. Its policies, services and scheduled tasks are back to how they were before you turned it on. Anything changed since was left as it is.");
     }
 
     /// <summary>Check whether all known telemetry services are currently disabled.</summary>

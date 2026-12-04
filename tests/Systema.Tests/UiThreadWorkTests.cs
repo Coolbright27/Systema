@@ -28,7 +28,7 @@ public class UiThreadWorkTests
     public void HomeRecommendationChecks_RunOnAWorkerThread(string call)
     {
         string vm = Src("ViewModels", "DashboardViewModel.cs");
-        int start = vm.IndexOf("private async Task CheckAutoPilotStatusAsync", StringComparison.Ordinal);
+        int start = vm.IndexOf("private async Task<AutoPilotCheck?> CheckAutoPilotStatusAsync", StringComparison.Ordinal);
         int workerOpen = vm.IndexOf("await RunOnLargeStackAsync(() =>", vm.IndexOf("var extras", start, StringComparison.Ordinal), StringComparison.Ordinal);
         int workerClose = vm.IndexOf("end of the worker-thread recommendation checks", workerOpen, StringComparison.Ordinal);
         int at = vm.IndexOf(call, start, StringComparison.Ordinal);
@@ -43,7 +43,12 @@ public class UiThreadWorkTests
         string vm = Src("ViewModels", "DashboardViewModel.cs");
         int init = vm.IndexOf("private async Task InitAsync()", StringComparison.Ordinal);
         int end  = vm.IndexOf('}', init);
-        Assert.DoesNotContain("await CheckAutoPilotStatusAsync()", vm[init..end]);
+        Assert.True(init > 0 && end > init, "InitAsync not found");
+        // RefreshAsync already starts the first check; a second call here ran it twice at launch.
+        // Matched without arguments so a changed signature can't quietly make this pass.
+        Assert.Contains("await RefreshAsync();", vm[init..end]);
+        Assert.DoesNotContain("CheckAutoPilotStatusAsync(", vm[init..end]);
+        Assert.DoesNotContain("CheckAndHealAsync(", vm[init..end]);
     }
 
     [Fact]

@@ -323,7 +323,9 @@ public sealed class ThermalManagementService
                     try { return item["CurrentValue"]?.ToString(); }
                     catch (Exception ex)
                     {
-                        _log.Info("ThermalManagementService", $"ReadCurrentValueSafe('{attrName}') CurrentValue unreadable: {ex.Message}");
+                        // Read on every power change; the same answer each time is said once.
+                        _log.InfoWhenChanged("ThermalManagementService", $"thermal-unreadable-{attrName}",
+                            $"ReadCurrentValueSafe('{attrName}') CurrentValue unreadable: {ex.Message}");
                         return null;
                     }
                 }

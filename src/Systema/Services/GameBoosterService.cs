@@ -47,6 +47,21 @@ public sealed class GameBoosterService : IDisposable
     private string? _lastForegroundName;
     private TrayService?     _tray;
 
+    // ── Boost from the game's start (0.7.398, Core/GameStartRules.cs) ──
+    // Windows' "a process started" event: a game Game Boost knows starts its boost right then,
+    // instead of when its window comes to the front 15 to 35 s later. The window checks above stay
+    // as the fallback, and the log says, as an error, when the fallback was what caught a game.
+    private System.Management.ManagementEventWatcher? _gameStartWatcher;
+    /// <summary>When the start watcher began listening (UTC), or null while it isn't.</summary>
+    private DateTime? _watchingGameStartsSince;
+    /// <summary>The running boost started with its game, which hasn't come up on screen yet.</summary>
+    private volatile bool _waitingForLaunchedGame;
+    /// <summary>When that game's process started (UTC). Read and written under <see cref="_lock"/>.</summary>
+    private DateTime _launchedGameStartedAt;
+    /// <summary>Games the watcher saw start (pid → when), boosted or not, so the fallback can tell a
+    /// game the watcher missed from one it saw but held back. Kept as long as the longest boost.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, DateTime> _gameStartsSeen = new();
+
     // ── State ──────────────────────────────────────────────────────────────────
     private bool _boostActive;
     private bool _manualBoostActive;
@@ -165,11 +180,13 @@ public sealed class GameBoosterService : IDisposable
         }
     }
 
-    // Flush modified pages + purge standby list to maximise immediately-free RAM.
-    // Requires SeProfileSingleProcessPrivilege (available to admin processes).
-    [DllImport("ntdll.dll")]
-    private static extern uint NtSetSystemInformation(int SystemInformationClass,
-        ref uint SystemInformation, uint SystemInformationLength);
+    // There used to be a standby-list purge here (NtSetSystemInformation) after the trim. It never
+    // ran: it needs SeProfileSingleProcessPrivilege, which nothing turns on, so it failed silently
+    // while the log said "System standby list purged". Its command values were wrong too: 1 is
+    // "capture and reset accessed bits" and 2 is MemoryEmptyWorkingSets, which trims EVERY
+    // process, dwm and the game included. Made to work, it would only throw away Windows' file
+    // cache, the game's just-loaded files with it, for nothing: standby memory is already given
+    // to the game the moment it asks. So it's gone, and the trim reports only what it did.
 
     // Used to measure ullAvailPhys before and after the trim so the log reports
     // an actual MB-freed number instead of just "trimmed N processes" — diagnostics
@@ -202,9 +219,17 @@ public sealed class GameBoosterService : IDisposable
         catch { return 0; }
     }
 
-    private const int  SystemMemoryListInformation = 80;
-    private const uint MemoryFlushModifiedList     = 1; // move modified pages → standby
-    private const uint MemoryPurgeStandbyList      = 2; // evict standby list → free
+    /// <summary>Windows' memory load: the percent of physical memory in use, as Task Manager's
+    /// "In use" shows it. 0 on failure.</summary>
+    private static int GetMemoryInUsePercent()
+    {
+        try
+        {
+            var info = new MEMORYSTATUSEX();
+            return GlobalMemoryStatusEx(info) ? (int)info.dwMemoryLoad : 0;
+        }
+        catch { return 0; }
+    }
 
     private const uint PROCESS_SET_INFORMATION   = 0x0200;
     /// <summary>Enough to read a protected process's basics; PROCESS_QUERY_INFORMATION is not.</summary>
@@ -281,6 +306,10 @@ public sealed class GameBoosterService : IDisposable
     // Battery pause snapshot — non-null if charging was paused via vendor BIOS hook
     private BatteryPauseSnapshot? _batteryPauseSnapshot;
 
+    // Set by EndBoostForExit: Systema is closing (tray Exit, sign-out, restart, shutdown), so no
+    // new boost may start and the restore skips anything that only matters to a running app.
+    private volatile bool _exiting;
+
     // ── Crash-recovery persistence ───────────────────────────────────────────
     // On boost activation we write a JSON snapshot of all pre-boost originals.
     // On deactivation we delete it. If Systema starts and this file exists, the
@@ -325,7 +354,16 @@ public sealed class GameBoosterService : IDisposable
     public bool BoostActive           => _boostActive;
     public bool ManualBoostActive     => _manualBoostActive;
     public DateTime ManualBoostStartedAt => _manualBoostStartedAt;
-    public bool GamesInstalled        { get; private set; }
+    public bool GamesInstalled
+    {
+        get
+        {
+            bool scanned;
+            lock (_gamesScanLock) scanned = _gamesScanned;
+            if (!scanned) ScanForInstalledGames(quick: true);   // the background scan follows with every drive
+            lock (_gamesScanLock) return _gamesInstalled;
+        }
+    }
     public string? ActiveGameName     { get; private set; }
 
     // ── Session reporting ──────────────────────────────────────────────────────
@@ -478,23 +516,155 @@ public sealed class GameBoosterService : IDisposable
     };
 
 
-    private static readonly string[] GameLauncherFolders =
+    // ── "Does this PC have games?" signals ─────────────────────────────────────
+    // Any one is enough. Launchers and libraries often live off C: and Program Files, so the
+    // registry is checked first (it records them wherever they are), then the usual folders on
+    // every fixed drive. Things Windows 11 preinstalls for everyone (the Xbox app, Game Bar,
+    // Solitaire) deliberately don't count, or every PC would read as a gaming PC.
+
+    /// <summary>Registry keys that exist only once a game launcher or game service is installed.</summary>
+    private static readonly (bool Hklm, string Path, string What)[] GameRegistrySignals =
     {
-        @"C:\Program Files (x86)\Roblox",
-        @"C:\Program Files\Roblox",
-        @"C:\Program Files\Epic Games",
-        @"C:\Program Files (x86)\Steam",
-        @"C:\Program Files\Steam",
-        @"C:\Program Files (x86)\Battle.net",
-        @"C:\Program Files\Battle.net",
+        (false, @"Software\Valve\Steam",                                    "Steam"),
+        (true,  @"SOFTWARE\WOW6432Node\Valve\Steam",                        "Steam"),
+        (true,  @"SOFTWARE\WOW6432Node\Epic Games\EpicGamesLauncher",       "Epic Games"),
+        (false, @"Software\Epic Games\EOS",                                 "Epic Online Services"),
+        (true,  @"SOFTWARE\WOW6432Node\Blizzard Entertainment\Battle.net",  "Battle.net"),
+        (false, @"Software\Blizzard Entertainment\Battle.net",              "Battle.net"),
+        (true,  @"SOFTWARE\Electronic Arts\EA Desktop",                     "EA app"),
+        (true,  @"SOFTWARE\WOW6432Node\Origin",                             "Origin"),
+        (true,  @"SOFTWARE\WOW6432Node\Ubisoft\Launcher",                   "Ubisoft Connect"),
+        (true,  @"SOFTWARE\WOW6432Node\GOG.com\GalaxyClient",               "GOG Galaxy"),
+        (true,  @"SOFTWARE\WOW6432Node\Rockstar Games\Launcher",            "Rockstar Games Launcher"),
+        (false, @"Software\Roblox Corporation",                             "Roblox"),
+        // Gaming Services is what Game Pass and Xbox-app games install. Unlike the Xbox app, it
+        // isn't preinstalled.
+        (true,  @"SYSTEM\CurrentControlSet\Services\GamingServices",        "Gaming Services (Game Pass)"),
     };
+
+    /// <summary>Launcher folders under Program Files and Program Files (x86), on whatever drive
+    /// Windows is on.</summary>
+    private static readonly string[] ProgramFilesGameFolders =
+    {
+        "Steam", "Epic Games", "Battle.net", "Roblox", "EA Games", @"Electronic Arts\EA Desktop",
+        @"Ubisoft\Ubisoft Game Launcher", "GOG Galaxy", @"Rockstar Games\Launcher", "Riot Games",
+        "Minecraft Launcher",
+    };
+
+    /// <summary>Folders installers create at a drive's root: Game Pass's default install folder,
+    /// a Steam library, Riot's and Epic's defaults. Checked on every fixed drive.</summary>
+    private static readonly string[] DriveRootGameFolders =
+        { "XboxGames", "SteamLibrary", "Riot Games", "Epic Games" };
+
+    /// <summary>
+    /// True for a Store package that means games: Gaming Services, Minecraft (Bedrock) and the
+    /// Minecraft Launcher. Not the Xbox app, Game Bar or Solitaire, which Windows preinstalls.
+    /// </summary>
+    internal static bool IsGamingPackage(string packageFullName) =>
+        packageFullName.StartsWith("Microsoft.GamingServices_", StringComparison.OrdinalIgnoreCase) ||
+        packageFullName.StartsWith("Microsoft.MinecraftUWP_",   StringComparison.OrdinalIgnoreCase) ||
+        packageFullName.StartsWith("Microsoft.4297127D64EC6_",  StringComparison.OrdinalIgnoreCase);   // Minecraft Launcher
+
+    /// <summary>True for an installed-programs entry that is a game launcher or a Steam game.</summary>
+    internal static bool IsGameUninstallEntry(string keyName, string? displayName)
+    {
+        if (keyName.StartsWith("Steam App ", StringComparison.OrdinalIgnoreCase)) return true;   // every Steam game, any drive
+        if (string.IsNullOrWhiteSpace(displayName)) return false;
+        string n = displayName.Trim();
+        return n is "Steam" or "Origin" or "Roblox Player" or "Riot Client" or "League of Legends" or "VALORANT"
+            || n.StartsWith("Epic Games Launcher",     StringComparison.OrdinalIgnoreCase)
+            || n.StartsWith("Battle.net",              StringComparison.OrdinalIgnoreCase)
+            || n.StartsWith("EA app",                  StringComparison.OrdinalIgnoreCase)
+            || n.StartsWith("Ubisoft Connect",         StringComparison.OrdinalIgnoreCase)
+            || n.StartsWith("GOG GALAXY",              StringComparison.OrdinalIgnoreCase)
+            || n.StartsWith("Rockstar Games Launcher", StringComparison.OrdinalIgnoreCase)
+            || n.StartsWith("Minecraft Launcher",      StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// The first sign of games found on this PC, as a short description for the log, or null
+    /// when there is none. Cheap checks first; the installed-programs list only on PCs where
+    /// nothing else matched. <paramref name="includeOtherDrives"/> also looks at the root of
+    /// every fixed drive, which can wake a sleeping hard disk, so the quick scan (which may run
+    /// on the UI thread) leaves it to the background one. Never throws.
+    /// </summary>
+    internal static string? FindGamesSignal(bool includeOtherDrives = true)
+    {
+        foreach (var (hklm, path, what) in GameRegistrySignals)
+        {
+            try
+            {
+                using var key = (hklm ? Registry.LocalMachine : Registry.CurrentUser).OpenSubKey(path);
+                if (key != null) return what;
+            }
+            catch { }
+        }
+
+        try
+        {
+            using var packages = Registry.CurrentUser.OpenSubKey(
+                @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages");
+            var hit = packages?.GetSubKeyNames().FirstOrDefault(IsGamingPackage);
+            if (hit != null) return hit.Split('_')[0];
+        }
+        catch { }
+
+        var folders = new List<string>();
+        foreach (var root in new[] { Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                                     Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86) })
+            if (!string.IsNullOrEmpty(root))
+                folders.AddRange(ProgramFilesGameFolders.Select(f => Path.Combine(root, f)));
+        folders.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Roblox"));
+        folders.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), ".minecraft"));
+        folders.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Riot Games"));
+        if (includeOtherDrives)
+        {
+            try
+            {
+                foreach (var drive in System.IO.DriveInfo.GetDrives())
+                {
+                    // Fixed drives only: a network or removable drive can stall, and isn't where games live.
+                    if (drive.DriveType != System.IO.DriveType.Fixed || !drive.IsReady) continue;
+                    folders.AddRange(DriveRootGameFolders.Select(f => Path.Combine(drive.RootDirectory.FullName, f)));
+                }
+            }
+            catch { }
+        }
+        foreach (var folder in folders)
+        {
+            try { if (Directory.Exists(folder)) return folder; }
+            catch { }
+        }
+
+        foreach (var uninstall in new[]
+        {
+            (Registry.LocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (Registry.LocalMachine, @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (Registry.CurrentUser,  @"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+        })
+        {
+            try
+            {
+                using var root = uninstall.Item1.OpenSubKey(uninstall.Item2);
+                if (root == null) continue;
+                foreach (var name in root.GetSubKeyNames())
+                {
+                    using var entry = root.OpenSubKey(name);
+                    string? display = entry?.GetValue("DisplayName") as string;
+                    if (IsGameUninstallEntry(name, display)) return display ?? name;
+                }
+            }
+            catch { }
+        }
+        return null;
+    }
 
     // ── Anti-cheat / engine detection ─────────────────────────────────────────
     //
     // Used by FindRunningGame() to detect a gaming session via anti-cheat proxy
     // (when the game exe itself isn't in GameNames).
     //
-    // ALSO used by ApplyBoostOptions() to skip these processes during working-set
+    // ALSO used by the RAM trim rules (TrimSkipRules) to skip these processes during working-set
     // trim — kernel-mode AC drivers (Vanguard, EAC, BattlEye, etc.) can intercept
     // per-process memory API calls (OpenProcess, EmptyWorkingSet) and react with an
     // unrecoverable AccessViolation that terminates our process, or flag Systema in
@@ -547,7 +717,13 @@ public sealed class GameBoosterService : IDisposable
         // restore all settings to their pre-boost originals before doing anything else.
         RecoverBoostStateFromCrash();
         RestoreMultimediaProfile();   // crash-safe MMCSS restore (no-op unless a boost was left active)
+        // "Raise game priority": a network policy a boost that never ended left (a WMI call, so
+        // off this thread; nothing at all unless one was made).
+        _ = Task.Run(GamePriorityService.RemoveLeftoverNetworkPolicies);
         ResumeIndexing();             // crash-safe: un-pause the Search indexer if a boost left it suspended
+
+        // Screen off / sleep during a boost hands charging back (see StartAwayWatch).
+        StartAwayWatch();
 
         // Initial game install scan (large-stack thread — Process.GetProcesses() needs it)
         _ = RunOnLargeStackAsync(ScanForInstalledGames);
@@ -570,7 +746,106 @@ public sealed class GameBoosterService : IDisposable
         _fastGameTimer.Tick += (_, _) => FastForegroundGameCheck();
         _fastGameTimer.Start();
 
+        // A game's boost starts the moment the game starts (Core/GameStartRules.cs); the two timers
+        // above stay as the fallback.
+        StartGameStartWatcher();
+
         _log.Info("GameBoosterService", $"Monitoring started (interval: {_settings.GameCheckIntervalMinutes} min)");
+    }
+
+    // ── Boost from the game's start (Core/GameStartRules.cs) ──────────────────
+
+    /// <summary>
+    /// Listens for Windows' "a process started" event (Win32_ProcessStartTrace, the event Launch
+    /// Boost uses too) so a game's boost starts with the game. If Windows refuses it, the window
+    /// checks carry on as before, and the log says so once, as an error.
+    /// </summary>
+    private void StartGameStartWatcher()
+    {
+        if (_gameStartWatcher != null) return;
+        try
+        {
+            var watcher = new System.Management.ManagementEventWatcher(
+                new System.Management.WqlEventQuery("SELECT * FROM Win32_ProcessStartTrace"));
+            watcher.EventArrived += OnProcessStartedForGames;
+            watcher.Start();
+            _gameStartWatcher        = watcher;
+            _watchingGameStartsSince = DateTime.UtcNow;
+            _log.Info("GameBoosterService", "Watching for games starting, so a boost starts with the game");
+        }
+        catch (Exception ex)
+        {
+            _gameStartWatcher        = null;
+            _watchingGameStartsSince = null;
+            _log.Error("GameBoosterService",
+                $"Can't watch for games starting ({ex.Message}), so a boost starts only once a game's window comes up");
+        }
+    }
+
+    private void StopGameStartWatcher()
+    {
+        var watcher = _gameStartWatcher;
+        _gameStartWatcher        = null;
+        _watchingGameStartsSince = null;
+        if (watcher == null) return;
+        try { watcher.EventArrived -= OnProcessStartedForGames; watcher.Stop(); watcher.Dispose(); }
+        catch (Exception ex) { _log.Warn("GameBoosterService", $"Stopping the game start watcher failed: {ex.Message}"); }
+    }
+
+    /// <summary>
+    /// A process started. When it's a game Game Boost knows (Core/GameStartRules.cs), boost it now,
+    /// through the same CheckRunningGames as every other start, so opting out of a game's boost and
+    /// every other check still apply. Runs on a WMI thread.
+    /// </summary>
+    private void OnProcessStartedForGames(object sender, System.Management.EventArrivedEventArgs e)
+    {
+        try
+        {
+            if (_exiting) return;
+            var props = e.NewEvent.Properties;
+            int pid = Convert.ToInt32(props["ProcessID"].Value);
+            if (pid <= 4) return;
+
+            // The event's name can be cut short (Windows keeps 15 characters, so
+            // "FortniteClient-Win64-Shipping" arrives as "FortniteClient-"): read the real one.
+            string? path = RunningApps.ImagePath(pid);
+            string  raw  = path != null ? Path.GetFileName(path) : props["ProcessName"].Value?.ToString() ?? "";
+            string  name = raw.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? raw[..^4] : raw;
+
+            var start = GameStartRules.AtStart(new GameStartFacts(
+                Name:             name,
+                IsAntiCheat:      IsAntiCheat(name),
+                KnownOnlyByTitle: IsKnownOnlyByTitle(name),
+                KnownGame:        LooksLikeGame(name)));
+            if (start.Action != GameStartAction.StartBoost) return;
+
+            var now = DateTime.UtcNow;
+            _gameStartsSeen[pid] = now;
+            foreach (var (seenPid, seenAt) in _gameStartsSeen)
+                if (now - seenAt > MaxAutoBoostDuration) _gameStartsSeen.TryRemove(seenPid, out _);
+
+            if (!_settings.GameBoosterEnabled) return;   // seen, so the fallback won't call it missed
+            var started = new GameMatch(name, IsKnownGame: true, Pid: pid);
+            _ = RunOnLargeStackAsync(() => CheckRunningGames(started));
+        }
+        catch (Exception ex) { _log.Warn("GameBoosterService", $"Game start check failed: {ex.Message}"); }
+    }
+
+    /// <summary>A name that's only a game when its window title says so (javaw: Minecraft and every
+    /// other Java app). The window check decides those.</summary>
+    private static bool IsKnownOnlyByTitle(string processName)
+    {
+        foreach (var (name, _) in TitleQualifiedGames)
+            if (processName.Equals(name, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
+    /// <summary>When a process started (UTC), or null when it can't be read.</summary>
+    private static DateTime? ProcessStartedUtc(int pid)
+    {
+        if (pid <= 0) return null;
+        try { using var p = Process.GetProcessById(pid); return p.StartTime.ToUniversalTime(); }
+        catch { return null; }
     }
 
     public void UpdateCheckInterval(int minutes)
@@ -657,6 +932,7 @@ public sealed class GameBoosterService : IDisposable
         // Stop the check timer so it cannot try to re-activate while we're restoring
         _gameCheckTimer?.Stop();
         _fastGameTimer?.Stop();
+        StopGameStartWatcher();
         _manualBoostActive = false;
         _manualBoostTimeoutTimer?.Stop();
         _manualBoostTimeoutTimer = null;
@@ -762,33 +1038,68 @@ public sealed class GameBoosterService : IDisposable
     /// and gaming services stay enabled when privacy tweaks run. That is why it survives while the
     /// rest of the old detection machinery is gone.
     ///
-    /// It used to answer that three ways — a registry key list, a folder list, and a scan of every
-    /// running process looking for anti-cheat. Three mechanisms, three lists, one boolean. The
-    /// folder check alone is as good: if any of these launchers is installed, the answer is yes,
-    /// and if none of them is, no registry key was going to change the outcome.
+    /// Before 0.7.374 it only checked four launcher folders under C:\Program Files, so Game Pass,
+    /// Minecraft, the EA app, Ubisoft, GOG, Riot and any Steam library on another drive read as
+    /// "no games", and the Xbox services those games sign in with got disabled. It now uses
+    /// <see cref="FindGamesSignal"/>, and when games are found it turns back on the Xbox services
+    /// Systema itself had disabled for that reason.
     /// </summary>
-    public bool ScanForInstalledGames()
+    public bool ScanForInstalledGames() => ScanForInstalledGames(quick: false);
+
+    private bool ScanForInstalledGames(bool quick)
     {
-        bool found = false;
-        foreach (var folder in GameLauncherFolders)
+        string? signal = FindGamesSignal(includeOtherDrives: !quick);
+        bool    found  = signal != null;
+        bool    changed;
+        lock (_gamesScanLock)
         {
-            try { if (Directory.Exists(folder)) { found = true; break; } }
-            catch { }
+            changed = !_gamesScanned || found != _gamesInstalled;
+            _gamesInstalled = found;
+            _gamesScanned   = true;
+            _lastGamesScan  = DateTime.UtcNow;
         }
 
-        if (found != GamesInstalled)
+        if (changed)
         {
-            GamesInstalled = found;
-            _log.Info("GameBoosterService", $"Games installed: {found}");
+            _log.Info("GameBoosterService", found ? $"Games installed: true ({signal})" : "Games installed: false");
             GamesInstalledChanged?.Invoke(found);
+        }
+        // Not when the user has said they manage the Xbox services themselves (Settings).
+        if (found && !_settings.XboxServicesUserOverride)
+        {
+            // Off the caller's thread: the quick scan can run on the UI thread, and this may fall
+            // back to sc.exe. Idempotent, so an overlapping run does nothing twice.
+            _ = Task.Run(() =>
+            {
+                try { _serviceControl.RestoreXboxServicesDisabledForNoGames(); }
+                catch (Exception ex) { _log.Warn("GameBoosterService", $"Xbox services fix-up failed: {ex.Message}"); }
+            });
         }
         return found;
     }
 
+    // Read before the first scan finishes (Auto Pilot's first check can be), GamesInstalled scans
+    // right there instead of answering "no games", which was enough to disable the Xbox services.
+    private readonly object _gamesScanLock = new();
+    private bool     _gamesInstalled;
+    private bool     _gamesScanned;
+    private DateTime _lastGamesScan;
+    private static readonly TimeSpan GamesRescanInterval = TimeSpan.FromMinutes(30);
+
     // ── Running Game Detection ─────────────────────────────────────────────────
 
-    private void CheckRunningGames()
+    private void CheckRunningGames() => CheckRunningGames(startedGame: null);
+
+    /// <param name="startedGame">A game the start watcher just saw start, whose window may not be up
+    /// yet (Core/GameStartRules.cs). Null for the timers' checks.</param>
+    private void CheckRunningGames(GameMatch? startedGame)
     {
+        // A game installed while Systema runs is noticed within half an hour, not at the next
+        // start. Ahead of the master switch: the Xbox-services decision needs it either way.
+        bool rescanDue;
+        lock (_gamesScanLock) rescanDue = DateTime.UtcNow - _lastGamesScan > GamesRescanInterval;
+        if (rescanDue) ScanForInstalledGames();
+
         if (!_settings.GameBoosterEnabled) return; // master switch
 
         try
@@ -797,6 +1108,42 @@ public sealed class GameBoosterService : IDisposable
             // but the shouldActivate/shouldDeactivate decision is made inside the lock
             // to avoid racing with ActivateBoost/DeactivateBoost from concurrent callers.
             GameMatch? detected = FindRunningGame();
+
+            // A game that just started, its window not up yet: boost it now, so its whole load is
+            // boosted, instead of when it comes to the front. A game already on screen comes first.
+            bool startingNow = false;
+            if (detected == null && startedGame is { } justStarted && IsProcessAlive(justStarted.Pid))
+            {
+                detected    = justStarted;
+                startingNow = true;
+            }
+
+            // A boost that started with its game: has the game come up on screen yet? It's kept while
+            // the game loads, and ends if the game never comes up (Core/GameStartRules.cs).
+            bool gaveUp = false;
+            if (_waitingForLaunchedGame && _boostActive && !startingNow && _activeMatch is { } launched)
+            {
+                bool onScreen = detected is { } seen &&
+                                (seen.Pid == launched.Pid || seen.Name.Equals(launched.Name, StringComparison.OrdinalIgnoreCase));
+                TimeSpan sinceStart;
+                lock (_lock) sinceStart = DateTime.UtcNow - _launchedGameStartedAt;
+                switch (GameStartRules.Watch(onScreen, sinceStart))
+                {
+                    case LaunchWatch.CameUp:
+                        _waitingForLaunchedGame = false;
+                        _log.Info("GameBoosterService",
+                            $"{launched.Name} came up on screen {sinceStart.TotalSeconds:F1} s after it started, boosted the whole time");
+                        break;
+                    case LaunchWatch.NeverCameUp:
+                        _waitingForLaunchedGame = false;
+                        gaveUp   = true;
+                        detected = null;
+                        _log.Warn("GameBoosterService",
+                            $"{launched.Name} started but hadn't come up on screen after " +
+                            $"{GameStartRules.ComeUpWithin.TotalMinutes:0} minutes, so its boost ended");
+                        break;
+                }
+            }
 
             // SESSION STICKINESS. Detection answers "is a game on screen right now", which is the
             // right question for STARTING a boost and the wrong one for ending it: a fullscreen
@@ -807,7 +1154,7 @@ public sealed class GameBoosterService : IDisposable
             // Once a boost is running for a real, named game, the only thing that ends it is that
             // game exiting. The anti-cheat tier in FindRunningGame already covers the alt-tab case
             // for protected titles; this covers everything else.
-            if (detected == null && _boostActive && _activeMatch is { IsKnownGame: true } active
+            if (!gaveUp && detected == null && _boostActive && _activeMatch is { IsKnownGame: true } active
                 && IsProcessAlive(active.Pid))
             {
                 // ...but "the process is alive" is not the same as "you are still playing". A
@@ -854,7 +1201,10 @@ public sealed class GameBoosterService : IDisposable
                 bool shouldDeactivate = detectedGame == null && _boostActive && !_manualBoostActive;
 
                 if (shouldActivate)
+                {
                     postLockAction = ActivateBoost(detected!.Value);
+                    if (_boostActive) NoteHowTheBoostStarted(detected!.Value, startingNow);
+                }
                 else if (shouldDeactivate)
                     postLockAction = DeactivateBoost();
             }
@@ -863,6 +1213,52 @@ public sealed class GameBoosterService : IDisposable
         catch (Exception ex)
         {
             _log.Error("GameBoosterService", "Game check failed", ex);
+        }
+    }
+
+    /// <summary>
+    /// Right after a boost started, under <see cref="_lock"/>. One the start watcher started waits
+    /// for its game to come up on screen. One the window checks started is held up against the
+    /// watcher (Core/GameStartRules.cs): a game the watcher missed, or saw late, is an error in the
+    /// log, so a fallback that keeps catching games shows up in the diagnostic report.
+    /// </summary>
+    private void NoteHowTheBoostStarted(GameMatch match, bool startedWithTheGame)
+    {
+        DateTime  now         = DateTime.UtcNow;
+        DateTime? gameStarted = ProcessStartedUtc(match.Pid);
+
+        if (startedWithTheGame)
+        {
+            _waitingForLaunchedGame = true;
+            _launchedGameStartedAt  = gameStarted ?? now;
+            TimeSpan after = now - _launchedGameStartedAt;
+            if (GameStartRules.SeenLate(after))
+                _log.Error("GameBoosterService",
+                    $"Game Boost was late for {match.Name}: Windows reported it starting {after.TotalSeconds:F0} s after it did, " +
+                    "so the boost only started then");
+            else
+                _log.Info("GameBoosterService",
+                    $"Boost started with {match.Name} as it launched, {after.TotalSeconds:F1} s after it started (its window isn't up yet)");
+            return;
+        }
+
+        if (!match.IsKnownGame || match.Pid <= 0) return;   // a Manual Boost, or a game only its anti-cheat gave away
+        var verdict = GameStartRules.AtFallback(new FallbackFacts(
+            WatchingSince:    _watchingGameStartsSince,
+            SeenStarting:     _gameStartsSeen.ContainsKey(match.Pid),
+            GameStarted:      gameStarted,
+            BoostStarted:     now,
+            KnownOnlyByTitle: IsKnownOnlyByTitle(match.Name)));
+        switch (verdict.Verdict)
+        {
+            case FallbackVerdict.Missed:
+                _log.Error("GameBoosterService",
+                    $"Game Boost missed {match.Name} starting: the boost began {(now - gameStarted!.Value).TotalSeconds:F0} s " +
+                    "after the game started, once its window came up (the fallback caught it)");
+                break;
+            case FallbackVerdict.Note:
+                _log.Info("GameBoosterService", $"Boost for {match.Name} started when its window came up ({verdict.Rule})");
+                break;
         }
     }
 
@@ -980,6 +1376,14 @@ public sealed class GameBoosterService : IDisposable
 
         try
         {
+            // A boost that started with its game is waiting for the game to come up on screen:
+            // the full check runs every tick (4 s) until it does, or the wait runs out.
+            if (_waitingForLaunchedGame)
+            {
+                _ = RunOnLargeStackAsync(CheckRunningGames);
+                return;
+            }
+
             var (fgPid, fgName) = GetForegroundProcess();
             if (fgPid == 0) return;
 
@@ -1071,13 +1475,16 @@ public sealed class GameBoosterService : IDisposable
             //  3. A game is open but hidden AND its anti-cheat is loaded. A fullscreen game
             //     minimises the moment you alt-tab, so "hidden" is the normal state whenever the
             //     user looks at anything else — including Systema.
-            //  4. Anti-cheat is loaded and a real app is in front, but we recognise nothing. Still
-            //     a session worth boosting the system for; we just cannot name it.
+            //  4. Anti-cheat is loaded and something GAME-LIKE is in front that we can't name:
+            //     it fills its monitor with no title bar (how games run) and isn't a browser,
+            //     player, slideshow or launcher. This used to accept ANY app but Explorer, and
+            //     several anti-cheats stay loaded with no game open (PunkBuster and FACEIT start
+            //     with Windows, Vanguard stays after a match), so plain browsing got a full boost:
+            //     Wi-Fi and Bluetooth off, charging paused, notifications silenced, for hours.
             if (foreground != null) return foreground;
             if (visible    != null) return visible;
             if (antiCheat && running != null) return running;
-            if (antiCheat && fgPid != 0 &&
-                !fgName.Equals("explorer", StringComparison.OrdinalIgnoreCase))
+            if (antiCheat && fgPid != 0 && IsGameLikeForeground(fgName))
                 return new GameMatch(UnknownGameName, IsKnownGame: false);
         }
         catch { }
@@ -1140,6 +1547,198 @@ public sealed class GameBoosterService : IDisposable
         catch { return (0, ""); }
     }
 
+    // ── "Is what's in front a game?" (the anti-cheat rule) ─────────────────────
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WinRect { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO { public int cbSize; public WinRect rcMonitor; public WinRect rcWork; public uint dwFlags; }
+
+    [DllImport("user32.dll")] private static extern bool   GetWindowRect(IntPtr hWnd, out WinRect rect);
+    [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] private static extern bool   GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO info);
+    [DllImport("user32.dll")] private static extern bool   IsZoomed(IntPtr hWnd);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] private static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int index);
+    private const int  GWL_STYLE                = -16;
+    private const long WS_CAPTION               = 0x00C00000L;
+    private const uint MONITOR_DEFAULTTONEAREST = 2;
+
+    /// <summary>True when a window rectangle covers its whole monitor.</summary>
+    internal static bool CoversMonitor(int left, int top, int right, int bottom,
+                                       int monLeft, int monTop, int monRight, int monBottom) =>
+        left <= monLeft && top <= monTop && right >= monRight && bottom >= monBottom;
+
+    /// <summary>
+    /// The window in front looks like a game being played: it covers its whole monitor (exclusive
+    /// or borderless full screen), it isn't an ordinary window maximized, it has no title bar, and
+    /// it isn't one of <see cref="GameProcesses.NotGamesInFront"/>. Pure, so the rule is testable.
+    /// </summary>
+    internal static bool LooksLikeGameWindow(bool coversMonitor, bool maximized, bool hasCaption, string processName) =>
+        coversMonitor && !maximized && !hasCaption && !GameProcesses.NotGamesInFront.Contains(processName);
+
+    private static bool IsGameLikeForeground(string processName)
+    {
+        try
+        {
+            IntPtr hwnd = GetForegroundWindow();
+            if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out var w)) return false;
+            IntPtr mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+            if (mon == IntPtr.Zero || !GetMonitorInfo(mon, ref mi)) return false;
+
+            bool covers  = CoversMonitor(w.Left, w.Top, w.Right, w.Bottom,
+                                         mi.rcMonitor.Left, mi.rcMonitor.Top, mi.rcMonitor.Right, mi.rcMonitor.Bottom);
+            long style   = GetWindowLongPtr(hwnd, GWL_STYLE).ToInt64();
+            bool caption = (style & WS_CAPTION) == WS_CAPTION;
+            return LooksLikeGameWindow(covers, IsZoomed(hwnd), caption, processName);
+        }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// For Launch Boost and the nap engine: true when a process name is a known game or
+    /// anti-cheat. Systema must never change a game process (changing a protected game's
+    /// priority is what anti-cheat reads as tampering: Fortnite, BeamNG and Roblox closed over
+    /// it), so both ask this first. Names that are only a game with the right window title
+    /// ("javaw" is Minecraft and every other Java app) don't count on the name alone.
+    /// </summary>
+    internal static bool IsGameOrAntiCheatName(string processName)
+    {
+        if (string.IsNullOrEmpty(processName)) return false;
+        if (IsAntiCheat(processName)) return true;
+        if (!LooksLikeGame(processName)) return false;
+        foreach (var (name, _) in TitleQualifiedGames)
+            if (processName.Equals(name, StringComparison.OrdinalIgnoreCase)) return false;
+        return true;
+    }
+
+    // ── Who the boost's RAM trim leaves alone ──────────────────────────────────
+
+    /// <summary>What the RAM trim rules know about one process.</summary>
+    internal sealed record TrimFacts(
+        int Pid,
+        string Name,
+        /// <summary>The boosted game's PID: 0 for a Manual Boost.</summary>
+        int GamePid,
+        /// <summary>The boosted game's name: "Manual Boost", or "Unknown Game" when anti-cheat
+        /// found a game it can't name.</summary>
+        string GameName,
+        /// <summary>Whoever owns the window in front.</summary>
+        int ForegroundPid,
+        /// <summary>Its executable path. A lookup, so only the last rule reads it.</summary>
+        Lazy<string?> ImagePath);
+
+    private sealed record TrimRule(string Name, Func<TrimFacts, bool> Skips);
+
+    /// <summary>
+    /// The processes the boost's RAM trim never touches. FIRST MATCH WINS, and anything no rule
+    /// names is trimmed. Systema never changes a game process (see ActivateBoost): EmptyWorkingSet
+    /// on a protected game is what anti-cheat can read as tampering, and a game pushed out of memory
+    /// stutters while it pages back in. The trim used to skip only a process with the boosted game's
+    /// name, so a Manual Boost, or a game anti-cheat found but couldn't name ("Unknown Game"), had
+    /// the game itself trimmed.
+    /// </summary>
+    private static readonly TrimRule[] TrimSkipRules =
+    {
+        new("System process",                       f => f.Pid <= 4),
+        new("The game being boosted",               f => (f.GamePid > 0 && f.Pid == f.GamePid)
+                                                       || f.Name.Equals(f.GameName, StringComparison.OrdinalIgnoreCase)),
+        // A Manual Boost, or an unnamed game anti-cheat found: the game is what's in front.
+        new("The app in front",                     f => f.ForegroundPid > 0 && f.Pid == f.ForegroundPid),
+        // Trimming dwm makes the compositor page from disk and breaks NVIDIA MPO / Independent Flip
+        // for the whole desktop: the tearing the boost is meant to prevent.
+        new("Display, audio or graphics driver",    f => VsyncCriticalProcessNames.Contains(f.Name)),
+        // Running next to the game on purpose. Trimmed at every game start, voice chat crackled and
+        // a recording or stream dropped frames while they paged back in (audit #53). Browsers and
+        // the like are still trimmed: that's what the trim is for.
+        new("Voice chat, streaming or recording",   f => PlayedAlongsideNames.Contains(f.Name)),
+        // Anti-cheat drivers can kill Systema with an AccessViolation for touching their process,
+        // or flag it as a threat.
+        new("A game or its anti-cheat",             f => IsGameOrAntiCheatName(f.Name)),
+        // Everything a game brings along, by its install: a library folder, or a Store package that
+        // ships as a game (0.7.396). The Store copy of Roblox runs RobloxCrashHandler next to the
+        // player, which no name list knows; only the website copy's folder was on the list.
+        new("Installed in a game library",          f => GameProcesses.IsGameInstall(f.ImagePath.Value)),
+    };
+
+    /// <summary>
+    /// Apps people run alongside a game on purpose: voice chat, streaming and recording. The boost's
+    /// RAM trim leaves them alone (process names, any case).
+    /// </summary>
+    internal static readonly HashSet<string> PlayedAlongsideNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        // Voice chat
+        "Discord", "DiscordPTB", "DiscordCanary", "DiscordDevelopment", "Vesktop",
+        "TeamSpeak", "ts3client_win64", "ts3client_win32", "mumble", "Guilded",
+        // Streaming and recording
+        "obs64", "obs32", "obs", "Streamlabs OBS", "Streamlabs Desktop",
+        "XSplit.Core", "Medal", "MedalEncoder",
+        "NVIDIA Share",                       // GeForce Experience / NVIDIA app overlay and recording
+        "AMDRSServ",                          // AMD Software's recording (ReLive)
+        "bcastdvr",                           // Windows' Game Bar recording
+    };
+
+    /// <summary>The trim rule names, in order (pinned by NeverTouchGamesTests).</summary>
+    internal static IEnumerable<string> TrimSkipRuleNames => TrimSkipRules.Select(r => r.Name);
+
+    /// <summary>Why the RAM trim leaves this process alone, or null to trim it.</summary>
+    internal static string? TrimSkipReason(TrimFacts f)
+    {
+        foreach (var rule in TrimSkipRules)
+            if (rule.Skips(f)) return rule.Name;
+        return null;
+    }
+
+    // ── Raise game priority (on by default, warned) ───────────────────────────
+
+    private readonly GamePriorityService _gamePriority = new();
+    private static bool _basePriorityPrivilegeEnabled;
+
+    /// <summary>
+    /// "Raise game priority": asks Core/GamePriorityRules.cs whether to, then raises the real game
+    /// process(es). A second pass 20 s later picks up processes the game starts while it loads, and
+    /// GamePriorityService's keeper holds them at High until the boost ends.
+    /// </summary>
+    private void RaiseGamePriority(GameMatch match, string gameName)
+    {
+        var decision = GamePriorityRules.DecideSession(new GamePrioritySessionFacts(
+            OptionOn: _settings.GameBoosterRaiseGamePriority,
+            GamePid:  match.IsKnownGame ? match.Pid : 0));
+        if (!decision.Raise)
+        {
+            if (_settings.GameBoosterRaiseGamePriority)
+                _log.Info("GameBoosterService", $"Raise game priority: nothing raised for {gameName} ({decision.Rule}).");
+            return;
+        }
+
+        // Disk (I/O) priority High needs "Increase scheduling priority" switched on in our own token.
+        // Admins have it, but it's off until asked for: without it Windows refuses with 0xC0000061
+        // (privilege not held), seen when testing the call on the dev PC. Once per run.
+        if (!_basePriorityPrivilegeEnabled)
+        {
+            _basePriorityPrivilegeEnabled = EnablePrivilege("SeIncreaseBasePriorityPrivilege");
+            if (!_basePriorityPrivilegeEnabled)
+                _log.Warn("GameBoosterService", "Raise game priority: Windows didn't grant 'Increase scheduling priority', so disk priority may stay Normal.");
+        }
+
+        try { _gamePriority.BeginSession(); _gamePriority.Raise(match.Pid, gameName); }
+        catch (Exception ex) { _log.Warn("GameBoosterService", $"Raise game priority failed: {ex.Message}"); }
+
+        int pid = match.Pid;
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(20));
+            try
+            {
+                // Same session and still on: anything new the game started while it loaded.
+                if (_boostActive && _activeMatch?.Pid == pid && _settings.GameBoosterRaiseGamePriority)
+                    _gamePriority.Raise(pid, gameName);
+            }
+            catch (Exception ex) { _log.Warn("GameBoosterService", $"Raise game priority (second pass) failed: {ex.Message}"); }
+        });
+    }
+
     // ── Boost Activation ──────────────────────────────────────────────────────
 
     /// <summary>
@@ -1149,6 +1748,10 @@ public sealed class GameBoosterService : IDisposable
     /// </summary>
     private Action? ActivateBoost(GameMatch match)
     {
+        // Systema is on its way out (EndBoostForExit). A game still on screen must not start a
+        // boost that nothing would be left to end.
+        if (_exiting) return null;
+
         // Applying a boost is the busiest second of Systema's life and it lands while a game is
         // launching. Ghost Mode has us at Idle priority, which stretched this to nine seconds and
         // starved the UI heartbeat into a false crash report. Take Normal priority for the duration.
@@ -1174,14 +1777,15 @@ public sealed class GameBoosterService : IDisposable
         // services paused by an OLDER Systema build still get restored on upgrade.
         CrashGuard.Mark($"Game Boost active for {gameName} (background services are no longer paused)");
 
-        // NO PER-PROCESS PRIORITY CHANGES. Systema deliberately does not touch the game process
-        // itself — not CPU priority, not I/O, not GPU, not memory, not power throttling.
+        // THE GAME PROCESS IS ONLY CHANGED BY "RAISE GAME PRIORITY", AN OPT-IN (OFF BY DEFAULT).
         //
-        // v0.7.281 tried it and it was actively harmful: anti-cheat treats external manipulation
-        // of a protected game as tampering. Fortnite (EAC), BeamNG and Roblox all force-closed.
-        // That is by design on their side, not a bug we can work around, and no amount of boost is
-        // worth ending the player's session. Everything a boost does now is SYSTEM-level (power
-        // plan, indexing, network, notifications) and leaves the game alone.
+        // v0.7.281 raised every game's CPU, I/O, GPU and memory priority and it was actively
+        // harmful: anti-cheat treats external manipulation of a protected game as tampering.
+        // Fortnite (EAC), BeamNG and Roblox all force-closed, so 0.7.282 took it out. The user
+        // asked for it back on 2026-11-29 as an option the Game Booster page warns about, aimed at
+        // the real game process(es) only, never a launcher or anti-cheat (GamePriorityService,
+        // Core/GamePriorityRules.cs). Everything else a boost does is SYSTEM-level (power plan,
+        // indexing, network, notifications) and leaves the game alone.
         //
         // Process Lasso's ProBalance exclusion stays: it changes Lasso's own configuration, not
         // the game process.
@@ -1202,6 +1806,9 @@ public sealed class GameBoosterService : IDisposable
 
         // Apply new boost options (memory, notifications, power plan)
         ApplyBoostOptions(gameName);
+
+        // "Raise game priority" (on by default): only when it's on and the game's process is known.
+        RaiseGamePriority(match, gameName);
 
         // All risky operations complete — clear the crash sentinel so a normal GC pause
         // during the boost session doesn't trigger a false crash report.
@@ -1237,7 +1844,10 @@ public sealed class GameBoosterService : IDisposable
         // and the network settings is real work that shouldn't crawl at Idle priority.
         using var priority = _tray?.BorrowNormalPriority();
 
-        // Nothing to restore on the game process — Systema never changed it. See ActivateBoost.
+        // Put back whatever "Raise game priority" changed on the game (nothing when it's off).
+        try { _gamePriority.Restore(); }
+        catch (Exception ex) { _log.Warn("GameBoosterService", $"Putting the game's priority back failed: {ex.Message}"); }
+
         if (_boostedProcessName != null && _processLasso.IsInstalled())
         {
             _processLasso.RemoveProBalanceExclusion(_boostedProcessName);
@@ -1246,6 +1856,7 @@ public sealed class GameBoosterService : IDisposable
 
         _boostedRealGame = false;
         _activeMatch   = null;
+        _waitingForLaunchedGame = false;
         _boostActive   = false;
         BoostedGameRegistry.SessionActive = false;
         ActiveGameName = null;
@@ -1253,6 +1864,11 @@ public sealed class GameBoosterService : IDisposable
 
         // Restore new boost options before restoring services
         RestoreBoostOptions();
+
+        // The plan is back to what it was when the boost started. If you plugged in or unplugged
+        // since, the battery mode decides again now (VisualViewModel, PowerSourceRules).
+        BoostedGameRegistry.HoldsPowerPlan = false;
+        BoostedGameRegistry.RaiseSessionEnded();
 
         _log.Info("GameBoosterService", "Game session ended — restoring services");
 
@@ -1291,7 +1907,8 @@ public sealed class GameBoosterService : IDisposable
             else
                 BoostDeactivated?.Invoke();
             _tray?.SetTooltip("Systema");
-            _tray?.ShowBalloon("Game Boost Ended", "Services restored to normal.", System.Windows.Forms.ToolTipIcon.Info);
+            // Boosts haven't paused services in a long time; this said "Services restored" anyway.
+            _tray?.ShowBalloon("Game Boost ended", "Everything Game Boost changed is back to normal.", System.Windows.Forms.ToolTipIcon.Info);
         };
     }
 
@@ -1340,27 +1957,35 @@ public sealed class GameBoosterService : IDisposable
         if (_settings.GameBoosterDisableNagle)          ApplyDisableNagle();
         if (_settings.GameBoosterFlushDns)              FlushDns();
         if (_settings.GameBoosterNicPowerSaving)        ApplyNicPowerSaving();
-        // WiFi disable uses NetworkInterface and WLAN API — both can trigger network driver
-        // callbacks that block the calling thread for several seconds. Fire on a threadpool
-        // thread so the DispatcherTimer tick (or lock-holding background thread) is not stalled.
-        if (_settings.GameBoosterDisableWifiOnEthernet)
-            _ = System.Threading.Tasks.Task.Run(ApplyDisableWifi);
-        // Bluetooth uses SetupAPI device enable/disable — can briefly stall while the
-        // driver stack unloads, so fire on a threadpool thread like Wi-Fi.
-        if (_settings.GameBoosterDisableBluetooth)
-            _ = System.Threading.Tasks.Task.Run(ApplyDisableBluetooth);
+        // Wi-Fi and Bluetooth are switched here, in order, not on fire-and-forget workers. The
+        // workers were there so a slow driver couldn't stall a timer tick, but every boost now
+        // starts on a worker already (CheckRunningGames, EnableManualBoostAsync). Running them
+        // inline is what lets each one be written to the crash-recovery file BEFORE it goes off
+        // (see ApplyDisableWifi). Recorded afterwards, from a worker, a crash or power loss in
+        // between left the radio off for good, and a boost that ended within seconds restored
+        // before the worker had switched it off, leaving it off after the game.
+        if (_settings.GameBoosterDisableWifiOnEthernet) ApplyDisableWifi();
+        if (_settings.GameBoosterDisableBluetooth)      ApplyDisableBluetooth();
 
-        // 1. Aggressively trim RAM from background processes:
-        //    Step 1 — per-process: remove working-set floor then flush pages to standby list.
-        //    Step 2 — system-wide: flush modified pages, then purge the standby list so all
-        //             those pages become immediately free (not just potentially reusable).
+        // 1. Trim RAM from background processes: remove each one's working-set floor, then
+        //    flush its pages to the standby list, where Windows hands them to the game the moment
+        //    it asks. (No standby purge after it: see the note above GetAvailableRamMb.)
         //
         // VSYNC: we EXCLUDE dwm.exe, audiodg.exe, svchost.exe, and GPU vendor user-mode
         // processes. Trimming dwm's working set forces the compositor to page from disk
         // and breaks NVIDIA MPO / Independent Flip for the whole desktop — causing the
         // very tearing this Game Booster is trying to prevent. The list mirrors
         // MemoryService.VsyncCriticalProcessNames; keep them in sync.
-        if (_settings.GameBoosterFreeMemory)
+        //
+        // Only when memory is short (Core/MemoryTrimRules.cs, 0.7.398): with plenty free, Windows
+        // already gives the game what it asks for, and the trim only made every app page back in.
+        int memoryInUse = GetMemoryInUsePercent();
+        var trimWhen    = MemoryTrimRules.Decide(new MemoryTrimFacts(memoryInUse, MemoryTrimRules.GameStartTrimAbovePercent));
+        if (_settings.GameBoosterFreeMemory && !trimWhen.Trim)
+            _log.Info("GameBoosterService",
+                $"Memory not trimmed for {gameName}: {memoryInUse}% of memory is in use, and it only trims above " +
+                $"{MemoryTrimRules.GameStartTrimAbovePercent}% ({trimWhen.Rule})");
+        if (_settings.GameBoosterFreeMemory && trimWhen.Trim)
         {
             try
             {
@@ -1370,26 +1995,19 @@ public sealed class GameBoosterService : IDisposable
                 // diagnostic logs are directly comparable.
                 long beforeAvailMb = GetAvailableRamMb();
 
+                // Who is left alone is decided by TrimSkipRules, never here.
+                int gamePid = _activeMatch?.Pid ?? 0;
+                int fgPid   = GetForegroundProcess().Pid;
                 var procs = Process.GetProcesses();
                 int trimmed = 0, skipped = 0;
                 foreach (var proc in procs)
                 {
                     try
                     {
-                        if (proc.ProcessName.Equals(gameName, StringComparison.OrdinalIgnoreCase)) continue;
-                        if (proc.Id <= 4) continue;
-                        if (VsyncCriticalProcessNames.Contains(proc.ProcessName))
-                        {
-                            skipped++;
-                            continue;
-                        }
-                        // Never trim anti-cheat processes — kernel-mode AC drivers
-                        // (Vanguard, EAC, BattlEye, etc.) can intercept OpenProcess /
-                        // EmptyWorkingSet on their handles and react with an unrecoverable
-                        // AccessViolationException that terminates the whole process, or
-                        // flag Systema as a threat and cause a game ban.
-                        if (Array.Exists(AntiCheatNames, ac =>
-                            proc.ProcessName.Contains(ac, StringComparison.OrdinalIgnoreCase)))
+                        int pid = proc.Id;
+                        var facts = new TrimFacts(pid, proc.ProcessName, gamePid, gameName, fgPid,
+                                                  new Lazy<string?>(() => RunningApps.ImagePath(pid)));
+                        if (TrimSkipReason(facts) != null)
                         {
                             skipped++;
                             continue;
@@ -1416,19 +2034,6 @@ public sealed class GameBoosterService : IDisposable
                     finally { try { proc.Dispose(); } catch { } }
                 }
 
-                // Flush the modified-page list so dirty pages move to standby, then
-                // purge the standby list to turn standby pages into free pages the game
-                // can allocate without waiting for the memory manager to recycle them.
-                try
-                {
-                    uint cmd = MemoryFlushModifiedList;
-                    NtSetSystemInformation(SystemMemoryListInformation, ref cmd, sizeof(uint));
-                    cmd = MemoryPurgeStandbyList;
-                    NtSetSystemInformation(SystemMemoryListInformation, ref cmd, sizeof(uint));
-                    _log.Info("GameBoosterService", "System standby list purged");
-                }
-                catch (Exception ex2) { _log.Warn("GameBoosterService", $"StandbyPurge failed: {ex2.Message}"); }
-
                 // Brief pause so Windows reclaims the trimmed pages before we re-sample,
                 // matching MemoryService.FreeRam (which sleeps 500ms for the same reason).
                 System.Threading.Thread.Sleep(500);
@@ -1436,7 +2041,7 @@ public sealed class GameBoosterService : IDisposable
                 long freedMb      = Math.Max(0, afterAvailMb - beforeAvailMb);
 
                 _log.Info("GameBoosterService",
-                    $"Freed ~{freedMb:N0} MB by trimming {trimmed} background processes for {gameName} (skipped {skipped} VSync-critical)");
+                    $"Freed ~{freedMb:N0} MB by trimming {trimmed} background processes for {gameName}, with {memoryInUse}% of memory in use (left {skipped} alone: the game, the app in front, other games and anti-cheat, display and audio)");
             }
             catch (Exception ex) { _log.Warn("GameBoosterService", $"FreeMemory failed: {ex.Message}"); }
         }
@@ -1509,11 +2114,18 @@ public sealed class GameBoosterService : IDisposable
                         UseShellExecute = false, CreateNoWindow = true
                     };
                     System.Diagnostics.Process.Start(set)?.WaitForExit();
+                    // The boost holds the plan now: plugging in or unplugging waits for it to end.
+                    BoostedGameRegistry.HoldsPowerPlan = true;
                     _log.Info("GameBoosterService", $"Switched to High Performance power plan (was: {_savedPowerPlanGuid ?? "unknown"})");
                 }
             }
             catch (Exception ex) { _log.Warn("GameBoosterService", $"HighPerfPowerPlan failed: {ex.Message}"); }
         }
+
+        // Save the crash-recovery file again now that everything is applied. The first save ran
+        // before any change, so it can't hold what applying learned: the original Dell charge mode
+        // read by the pause, and every value the Nagle and NIC steps actually changed.
+        PersistBoostState();
     }
 
     private void RestoreBoostOptions()
@@ -1523,7 +2135,9 @@ public sealed class GameBoosterService : IDisposable
         RestorePreventSleep();
 
         // –0.5. Resume battery charging if we paused it. Always best-effort; never
-        //       throws even if the snapshot is null or the vendor hook is gone.
+        //       throws even if the snapshot is null or the vendor hook is gone. (If the user was
+        //       away it's already resumed; writing the same original again is harmless.)
+        _chargingResumedForAway = false;
         RestoreBatteryPause();
 
         // 0. Restore new options (order: reverse of apply)
@@ -1563,7 +2177,9 @@ public sealed class GameBoosterService : IDisposable
                 if (svc.Status == ServiceControllerStatus.Stopped)
                 {
                     svc.Start();
-                    try { svc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(8)); } catch { }
+                    // On the way out there's no time to wait: the Start type above is what counts.
+                    if (!_exiting)
+                        try { svc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(8)); } catch { }
                 }
                 _log.Info("GameBoosterService", "Search indexing restored after boost");
             }
@@ -1670,8 +2286,12 @@ public sealed class GameBoosterService : IDisposable
                             if (iKey == null) continue;
                             var savedAck   = iKey.GetValue("TcpAckFrequency");
                             var savedDelay = iKey.GetValue("TCPNoDelay");
+                            // ApplyDisableNagle writes this one too, so it must be in the snapshot
+                            // or a crash mid-boost leaves it at 0 for good.
+                            var savedTicks = iKey.GetValue("TcpDelAckTicks");
                             restore.Add((path, "TcpAckFrequency", savedAck));
                             restore.Add((path, "TCPNoDelay",      savedDelay));
+                            restore.Add((path, "TcpDelAckTicks",  savedTicks));
                         }
                         catch { }
                     }
@@ -1752,10 +2372,12 @@ public sealed class GameBoosterService : IDisposable
             catch { }
         }
 
-        // WiFi / Bluetooth: no pre-read needed.  _wifiRadioDisabled and
-        // _bluetoothRadioDisabled default to false and are only set to true by
-        // the async Apply methods after they actually disable the radio.
-        // At persist-time they are correctly false (nothing disabled yet).
+        // Wi-Fi / Bluetooth: nothing to pre-read. Each one is written to the snapshot by its own
+        // Apply method just BEFORE it switches the radio off (and taken back out if the switch
+        // fails), so a crash at any point still turns it back on.
+        _wifiRadioDisabled      = false;
+        _bluetoothRadioDisabled = false;
+        _chargingResumedForAway = false;
 
         // ── Battery pause: capture the vendor mode BEFORE any WMI write so the
         //    snapshot persisted to disk contains the original. We set WasPaused=true
@@ -2020,12 +2642,13 @@ public sealed class GameBoosterService : IDisposable
             if (profKey == null) return;
 
             var cur = profKey.GetValue("SystemResponsiveness");
-            if (cur is int i && i == 0 && !_settings.MaxResponsivenessEnabled)
+            // 0 (older versions; Windows treats it as 20) or 10 (the fastest it allows, 0.7.393).
+            if (cur is int i && (i == 0 || i == SystemStabilityService.SystemResponsivenessFastest) && !_settings.MaxResponsivenessEnabled)
             {
-                // Adopt the existing 0 as the user's choice; stop auto-healing it.
+                // Adopt the existing value as the user's choice; stop auto-healing it.
                 _settings.MaxResponsivenessEnabled = true;
                 _log.Info("GameBoosterService",
-                    "SystemResponsiveness=0 detected — adopted as user preference; System Tweaks now owns this value (no longer auto-healed to 20)");
+                    $"SystemResponsiveness={i} detected — adopted as user preference; System Tweaks now owns this value (no longer auto-healed to 20)");
             }
         }
         catch (Exception ex)
@@ -2554,9 +3177,11 @@ public sealed class GameBoosterService : IDisposable
                 CloseHandle(_powerRequest);
                 _powerRequest = IntPtr.Zero;
             }
-            else
+            else if (!_exiting)
             {
-                // Clear on the same thread that set it, or the call does nothing.
+                // Clear on the same thread that set it, or the call does nothing. Not while exiting:
+                // EndBoostForExit restores on a worker while the UI thread waits for it, so this
+                // Invoke would deadlock, and the execution state ends with the process anyway.
                 System.Windows.Application.Current?.Dispatcher.Invoke(
                     () => SetThreadExecutionState(ES_CONTINUOUS));
             }
@@ -2593,10 +3218,14 @@ public sealed class GameBoosterService : IDisposable
             int current   = _batteryPause.GetBatteryPercent() ?? 80;
             int threshold = Math.Max(30, current - 20);
 
-            _batteryPauseSnapshot = _batteryPause.Pause(threshold);
-            if (_batteryPauseSnapshot != null)
+            // Keep the pre-read snapshot if Pause fails. A failed pause can still have half-written
+            // the BIOS (the thresholds land before the mode switch is refused), and the snapshot is
+            // what puts the original back; resuming to an unchanged mode is harmless.
+            var paused = _batteryPause.Pause(threshold);
+            if (paused != null) _batteryPauseSnapshot = paused;
+            if (paused != null)
                 _log.Info("GameBoosterService",
-                    $"Battery charging paused via {_batteryPauseSnapshot.Vendor} (was '{_batteryPauseSnapshot.OriginalMode ?? "unknown"}')");
+                    $"Battery charging paused via {paused.Vendor} (was '{paused.OriginalMode ?? "unknown"}')");
         }
         catch (Exception ex)
         {
@@ -2823,30 +3452,86 @@ public sealed class GameBoosterService : IDisposable
         _wifiRadioDisabled = false;
         try
         {
-            // Only disable Wi-Fi when at least one wired adapter is up.
-            bool ethernetUp = NetworkInterface.GetAllNetworkInterfaces()
-                .Any(n => n.OperationalStatus == OperationalStatus.Up
-                       && n.NetworkInterfaceType != NetworkInterfaceType.Loopback
-                       && n.NetworkInterfaceType != NetworkInterfaceType.Tunnel
-                       && n.NetworkInterfaceType != NetworkInterfaceType.Wireless80211
-                       && !n.Description.Contains("Virtual", StringComparison.OrdinalIgnoreCase)
-                       && !n.Description.Contains("VPN",     StringComparison.OrdinalIgnoreCase)
-                       && !n.Description.Contains("TAP",     StringComparison.OrdinalIgnoreCase));
-
-            if (!ethernetUp)
+            // Core/WifiOffRules.cs decides. Wi-Fi only goes off on a real wired adapter that
+            // Windows says has internet; it used to go off for any adapter not named "Virtual",
+            // "VPN" or "TAP", so a WARP, WireGuard or Tailscale tunnel over Wi-Fi took the internet
+            // down with it. A radio already off is never touched (the restore after the game would
+            // turn it ON); an unreadable one keeps the old behaviour. The cable is only read when
+            // the rules get that far.
+            var decision = WifiOffRules.Decide(new WifiOffFacts(
+                WifiOn: IsWifiRadioOn(),
+                Cable:  new Lazy<CableInternet>(ReadCableInternet)));
+            if (decision.Action != WifiOffAction.TurnWifiOff)
             {
-                _log.Info("GameBoosterService", "DisableWifi: no active ethernet — skipping");
+                _log.Info("GameBoosterService", $"DisableWifi: {decision.Rule}, so Wi-Fi is left as it is");
                 return;
             }
 
-            _wifiRadioDisabled = SetWifiSoftwareRadio(Dot11RadioState.Off);
+            // Write-ahead: into the crash-recovery file BEFORE the radio goes off, so a crash,
+            // power loss or kill from here on still turns Wi-Fi back on at the next start.
+            _wifiRadioDisabled = true;
+            PersistBoostState();
+
+            bool off = SetWifiSoftwareRadio(Dot11RadioState.Off);
+            if (!off)
+            {
+                _wifiRadioDisabled = false;
+                PersistBoostState();
+            }
             _log.Info("GameBoosterService",
-                _wifiRadioDisabled
-                    ? "DisableWifi: Wi-Fi software radio turned off (Quick Settings will show grey)"
+                off ? "DisableWifi: Wi-Fi software radio turned off (Quick Settings will show grey)"
                     : "DisableWifi: no Wi-Fi interfaces found or WLAN API unavailable");
         }
         catch (Exception ex) { _log.Warn("GameBoosterService", $"ApplyDisableWifi failed: {ex.Message}"); }
     }
+
+    /// <summary>
+    /// The wired connection for Core/WifiOffRules.cs: Windows' own connectivity level for each
+    /// connected real wired adapter. Real is DnsService's hardware check (the driver says
+    /// physical, the device is plugged in, nothing in its name says VPN or virtual).
+    /// </summary>
+    internal static CableInternet ReadCableInternet()
+    {
+        var wired = DnsService.GetPhysicalAdapters()
+            .Where(a => a.IfType == 6)   // Ethernet
+            .Select(a => a.Guid)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var levels = new List<int?>();
+        foreach (var n in NetworkInterface.GetAllNetworkInterfaces())
+            if (wired.Contains(n.Id) && n.OperationalStatus == OperationalStatus.Up)
+                levels.Add(ConnectivityLevel(n));
+        return WifiOffRules.CableFrom(levels);
+    }
+
+    /// <summary>Windows' "does this adapter have internet" (NL_NETWORK_CONNECTIVITY_LEVEL_HINT),
+    /// null when it can't be asked (Windows older than 10 2004, or the adapter just went away).</summary>
+    private static int? ConnectivityLevel(NetworkInterface n)
+    {
+        try
+        {
+            var ip = n.GetIPProperties();
+            int index = -1;
+            try { index = ip.GetIPv4Properties()?.Index ?? -1; } catch { /* no IPv4 on it */ }
+            if (index < 0) try { index = ip.GetIPv6Properties()?.Index ?? -1; } catch { /* no IPv6 either */ }
+            if (index < 0) return null;
+            return GetNetworkConnectivityHintForInterface((uint)index, out var hint) == 0 ? hint.ConnectivityLevel : null;
+        }
+        catch { return null; }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NL_NETWORK_CONNECTIVITY_HINT
+    {
+        public int ConnectivityLevel;   // NL_NETWORK_CONNECTIVITY_LEVEL_HINT (WifiOffRules.Level*)
+        public int ConnectivityCost;    // NL_NETWORK_CONNECTIVITY_COST_HINT
+        [MarshalAs(UnmanagedType.U1)] public bool ApproachingDataLimit;
+        [MarshalAs(UnmanagedType.U1)] public bool OverDataLimit;
+        [MarshalAs(UnmanagedType.U1)] public bool Roaming;
+    }
+
+    [DllImport("iphlpapi.dll")]
+    private static extern uint GetNetworkConnectivityHintForInterface(uint interfaceIndex, out NL_NETWORK_CONNECTIVITY_HINT hint);
 
     private void RestoreWifi()
     {
@@ -2859,6 +3544,72 @@ public sealed class GameBoosterService : IDisposable
                 ok ? "RestoreWifi: Wi-Fi software radio restored" : "RestoreWifi: WLAN API call failed");
         }
         catch (Exception ex) { _log.Warn("GameBoosterService", $"RestoreWifi failed: {ex.Message}"); }
+    }
+
+    [DllImport("wlanapi.dll")]
+    private static extern uint WlanQueryInterface(IntPtr hClientHandle, ref Guid pInterfaceGuid,
+        WlanIntfOpcode OpCode, IntPtr pReserved, out uint pdwDataSize, out IntPtr ppData,
+        out uint pWlanOpcodeValueType);
+
+    /// <summary>
+    /// Whether Wi-Fi is on: true when any Wi-Fi interface has a band whose software AND hardware
+    /// radio are on, false when every band is off, null when it can't be read.
+    /// </summary>
+    private static bool? IsWifiRadioOn()
+    {
+        try
+        {
+            if (WlanOpenHandle(2, IntPtr.Zero, out _, out IntPtr hClient) != 0) return null;
+            try
+            {
+                if (WlanEnumInterfaces(hClient, IntPtr.Zero, out IntPtr pList) != 0) return null;
+                try
+                {
+                    uint count = (uint)Marshal.ReadInt32(pList, 0);
+                    int infoSz  = Marshal.SizeOf<WlanInterfaceInfo>();
+                    IntPtr pArr = pList + 8;   // skip dwNumberOfItems + dwIndex
+                    bool anyRead = false;
+                    for (int i = 0; i < count; i++)
+                    {
+                        var guid = Marshal.PtrToStructure<WlanInterfaceInfo>(pArr + i * infoSz).InterfaceGuid;
+                        if (WlanQueryInterface(hClient, ref guid, WlanIntfOpcode.RadioState, IntPtr.Zero,
+                                out uint size, out IntPtr data, out _) != 0 || data == IntPtr.Zero) continue;
+                        try
+                        {
+                            var bytes = new byte[size];
+                            Marshal.Copy(data, bytes, 0, (int)size);
+                            anyRead = true;
+                            if (AnyWifiBandOn(bytes)) return true;
+                        }
+                        finally { WlanFreeMemory(data); }
+                    }
+                    return anyRead ? false : null;
+                }
+                finally { WlanFreeMemory(pList); }
+            }
+            finally { WlanCloseHandle(hClient, IntPtr.Zero); }
+        }
+        catch { return null; }
+    }
+
+    /// <summary>
+    /// Reads a WLAN_RADIO_STATE: a DWORD band count, then 12-byte WLAN_PHY_RADIO_STATE entries
+    /// (band index, software state, hardware state; 1 = on). True when any band is on in both.
+    /// Checked against the dev laptop's AX201: 6 bands, 772 bytes, all on.
+    /// </summary>
+    internal static bool AnyWifiBandOn(byte[] radioState)
+    {
+        if (radioState.Length < 4) return false;
+        int bands = Math.Min(BitConverter.ToInt32(radioState, 0), 64);
+        for (int b = 0; b < bands; b++)
+        {
+            int at = 4 + b * 12;
+            if (at + 12 > radioState.Length) break;
+            if (BitConverter.ToInt32(radioState, at + 4) == (int)Dot11RadioState.On &&
+                BitConverter.ToInt32(radioState, at + 8) == (int)Dot11RadioState.On)
+                return true;
+        }
+        return false;
     }
 
     /// <summary>
@@ -2929,10 +3680,20 @@ public sealed class GameBoosterService : IDisposable
                 return;
             }
 
-            _bluetoothRadioDisabled = SetBluetoothRadioEnabled(false);
+            // Write-ahead, as for Wi-Fi. This one matters even more: the radio is disabled in
+            // Device Manager, which survives a restart, so a missed restore keeps Bluetooth mice,
+            // keyboards and headsets dead until Systema next runs.
+            _bluetoothRadioDisabled = true;
+            PersistBoostState();
+
+            bool off = SetBluetoothRadioEnabled(false);
+            if (!off)
+            {
+                _bluetoothRadioDisabled = false;
+                PersistBoostState();
+            }
             _log.Info("GameBoosterService",
-                _bluetoothRadioDisabled
-                    ? "DisableBluetooth: Bluetooth radio disabled"
+                off ? "DisableBluetooth: Bluetooth radio disabled"
                     : "DisableBluetooth: SetupAPI call failed — radio unchanged");
         }
         catch (Exception ex) { _log.Warn("GameBoosterService", $"ApplyDisableBluetooth failed: {ex.Message}"); }
@@ -3065,15 +3826,228 @@ public sealed class GameBoosterService : IDisposable
 
     // ── Xbox Services Logic ────────────────────────────────────────────────────
 
-    // ── Dispose ────────────────────────────────────────────────────────────────
+    // ── Away from the PC during a boost: let the battery charge ────────────────
+    //
+    // A boost holds Dell charging at 50-55% for the whole session, and closing the lid mid-game
+    // doesn't end the session (the game is still running), so a laptop left asleep on the charger
+    // didn't charge. The screen turning off is the signal. On a Modern Standby laptop (like the
+    // dev one) it is the first step of going to sleep, and Windows doesn't tell desktop apps about
+    // Modern Standby itself; while a boost holds its display power request it otherwise only
+    // happens when the user closes the lid, presses power or picks Sleep. Sleep on older (S3) PCs
+    // arrives through PowerModeChanged too. Charging is handed back at once, and paused again
+    // once the screen has been back on for a few seconds while the boost is still running.
 
-    public void Dispose()
+    private static readonly Guid ConsoleDisplayStateGuid = new("6fe69556-704a-47a0-8f24-c28d936fda47");
+    private const uint DEVICE_NOTIFY_CALLBACK = 2;
+    private const uint PBT_POWERSETTINGCHANGE = 0x8013;
+    private static readonly TimeSpan BackSettleDelay = TimeSpan.FromSeconds(15);
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate uint DeviceNotifyCallback(IntPtr context, uint type, IntPtr setting);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS
     {
-        _gameCheckTimer?.Stop();
-        _fastGameTimer?.Stop();
-        _manualBoostTimeoutTimer?.Stop();
+        public IntPtr Callback;
+        public IntPtr Context;
+    }
 
-        if (_boostActive)
-            DeactivateBoost()?.Invoke();
+    // Both documented in powrprof (Windows 8+). Checked on the dev laptop: registering reports the
+    // current state at once (PBT_POWERSETTINGCHANGE, 4-byte value).
+    [DllImport("powrprof.dll")]
+    private static extern uint PowerSettingRegisterNotification(ref Guid settingGuid, uint flags,
+        IntPtr recipient, out IntPtr registrationHandle);
+
+    [DllImport("powrprof.dll")]
+    private static extern uint PowerSettingUnregisterNotification(IntPtr registrationHandle);
+
+    private DeviceNotifyCallback? _displayCallback;   // kept alive: Windows holds a pointer to it
+    private IntPtr _displaySubscription;              // the DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS
+    private IntPtr _displayNotifyHandle;
+    private bool   _chargingResumedForAway;           // under _lock
+    private int    _awayGeneration;                   // the newest away/back event wins
+
+    private void StartAwayWatch()
+    {
+        try
+        {
+            _displayCallback     = OnPowerSettingChanged;
+            _displaySubscription = Marshal.AllocHGlobal(Marshal.SizeOf<DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS>());
+            Marshal.StructureToPtr(new DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS
+            {
+                Callback = Marshal.GetFunctionPointerForDelegate(_displayCallback),
+                Context  = IntPtr.Zero,
+            }, _displaySubscription, false);
+
+            var guid = ConsoleDisplayStateGuid;
+            uint rc = PowerSettingRegisterNotification(ref guid, DEVICE_NOTIFY_CALLBACK,
+                                                       _displaySubscription, out _displayNotifyHandle);
+            if (rc != 0)
+                _log.Warn("GameBoosterService", $"Screen-off watch unavailable (PowerSettingRegisterNotification {rc}); sleep still handled");
+        }
+        catch (Exception ex) { _log.Warn("GameBoosterService", $"Screen-off watch failed to start: {ex.Message}"); }
+
+        SystemEvents.PowerModeChanged += OnPowerModeChangedForAway;
+    }
+
+    private void StopAwayWatch()
+    {
+        try { SystemEvents.PowerModeChanged -= OnPowerModeChangedForAway; } catch { }
+        try
+        {
+            if (_displayNotifyHandle != IntPtr.Zero) PowerSettingUnregisterNotification(_displayNotifyHandle);
+            _displayNotifyHandle = IntPtr.Zero;
+            if (_displaySubscription != IntPtr.Zero) Marshal.FreeHGlobal(_displaySubscription);
+            _displaySubscription = IntPtr.Zero;
+        }
+        catch { }
+    }
+
+    private uint OnPowerSettingChanged(IntPtr context, uint type, IntPtr setting)
+    {
+        try
+        {
+            // POWERBROADCAST_SETTING: GUID (16 bytes), DataLength, then the value.
+            if (type == PBT_POWERSETTINGCHANGE && setting != IntPtr.Zero && Marshal.ReadInt32(setting, 16) >= 4)
+                OnAwayChanged(IsDisplayOff(Marshal.ReadInt32(setting, 20)), "screen");
+        }
+        catch { /* a notification must never throw back into Windows */ }
+        return 0;
+    }
+
+    private void OnPowerModeChangedForAway(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Suspend)     OnAwayChanged(away: true,  "sleep");
+        else if (e.Mode == PowerModes.Resume) OnAwayChanged(away: false, "sleep");
+    }
+
+    /// <summary>GUID_CONSOLE_DISPLAY_STATE: 0 off, 1 on, 2 dimmed. Only off counts as away.</summary>
+    internal static bool IsDisplayOff(int state) => state == 0;
+
+    private void OnAwayChanged(bool away, string what)
+    {
+        if (_exiting) return;
+        int gen = Interlocked.Increment(ref _awayGeneration);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                // Away acts at once: a sleeping laptop may not run us again for hours. Back waits
+                // for the screen to stay on, so a brief wake doesn't cost a pause cycle.
+                if (!away)
+                {
+                    await Task.Delay(BackSettleDelay);
+                    if (gen != Volatile.Read(ref _awayGeneration)) return;   // a newer event took over
+                }
+                lock (_lock)
+                {
+                    if (_exiting) return;
+                    if (away) ResumeChargingWhileAway(what);
+                    else      PauseChargingAgainAfterAway();
+                }
+            }
+            catch (Exception ex) { _log.Warn("GameBoosterService", $"Away-from-PC charging change failed: {ex.Message}"); }
+        });
+    }
+
+    /// <summary>Under _lock. Hands charging back while the user is away; keeps the snapshot, which
+    /// still holds the original mode for the boost's own restore.</summary>
+    private void ResumeChargingWhileAway(string what)
+    {
+        if (!_boostActive || _chargingResumedForAway || _batteryPauseSnapshot == null) return;
+        _batteryPause.Resume(_batteryPauseSnapshot);
+        _chargingResumedForAway = true;
+        _log.Info("GameBoosterService", what == "sleep"
+            ? "PC going to sleep during a Game Boost — charging resumed while it sleeps"
+            : "Screen turned off during a Game Boost — charging resumed while you're away");
+    }
+
+    /// <summary>Under _lock. Back at the PC with the boost still running: pause charging again.</summary>
+    private void PauseChargingAgainAfterAway()
+    {
+        if (!_chargingResumedForAway) return;
+        _chargingResumedForAway = false;
+        if (!_boostActive || !_settings.GameBoosterPauseCharging) return;
+        // Keep the boost's FIRST snapshot: it holds the mode from before the boost. Handing charging
+        // back doesn't confirm it worked, so a fresh read here could record the boost's own 50-55%
+        // pause as "the original", and the boost's restore would then leave charging capped for good.
+        var original = _batteryPauseSnapshot;
+        ApplyBatteryPause();
+        if (original != null) _batteryPauseSnapshot = original;
+        PersistBoostState();
+        _log.Info("GameBoosterService", "Back at the PC during a Game Boost — charging paused again");
+    }
+
+    // ── Ending a boost on the way out ──────────────────────────────────────────
+
+    /// <summary>
+    /// Ends an active boost because Systema is closing, or Windows is signing out, restarting or
+    /// shutting down. Nothing on any of those paths used to end it, so every change the boost made
+    /// outlived Systema until it next started: Dell charging held at 50-55% (overnight too, since
+    /// the BIOS keeps it), Bluetooth disabled in Device Manager, Wi-Fi off, notifications silenced.
+    /// <para>
+    /// Waits at most <paramref name="budget"/>: at sign-out and shutdown Windows gives an app only
+    /// a second or two. RestoreBoostOptions puts back what outlives a power-off first (charging,
+    /// then the radios), and anything that doesn't finish stays in boost_state.json, which the next
+    /// start restores. From here on no new boost can start, so a game still on screen can't
+    /// re-boost on the way out. Safe to call more than once, from any thread.
+    /// </para>
+    /// </summary>
+    /// <returns>True when no boost is left running.</returns>
+    public bool EndBoostForExit(string reason, TimeSpan budget)
+    {
+        _exiting = true;
+        try { _gameCheckTimer?.Stop(); _fastGameTimer?.Stop(); _manualBoostTimeoutTimer?.Stop(); }
+        catch { /* only tidiness: ActivateBoost already refuses once _exiting is set */ }
+        StopGameStartWatcher();
+        StopAwayWatch();
+
+        if (!Volatile.Read(ref _boostActive)) return true;
+
+        _log.Info("GameBoosterService", $"{reason} during a Game Boost: ending the boost first");
+        var timer = Stopwatch.StartNew();
+        var work = Task.Run(() =>
+        {
+            // A boost still being applied holds the lock; wait for it, but not past the budget.
+            if (!Monitor.TryEnter(_lock, budget)) return false;
+            try
+            {
+                // The UI notifications DeactivateBoost hands back are dropped: Systema is going away.
+                if (_boostActive) DeactivateBoost();
+                return true;
+            }
+            finally { Monitor.Exit(_lock); }
+        });
+
+        bool done;
+        try   { done = work.Wait(budget) && work.Result; }
+        catch { done = false; }
+
+        if (done)
+            _log.Info("GameBoosterService", $"Game Boost ended before exit in {timer.ElapsedMilliseconds} ms");
+        else
+            _log.Warn("GameBoosterService",
+                $"Game Boost didn't finish ending within {budget.TotalSeconds:0.#} s; what's left is put back at the next start");
+        return done;
+    }
+
+    public void Dispose() => EndBoostForExit("Game Booster disposed", TimeSpan.FromSeconds(10));
+
+    /// <summary>
+    /// Uninstall: if Systema stopped mid-boost without ending it (force-closed, power loss, the
+    /// installer closing it), puts back everything the boost changed from boost_state.json. This
+    /// is the same full restore the next start would do, so Dell charging, Wi-Fi and Bluetooth
+    /// come back too. The uninstaller's own reader of that file doesn't know about those. No UI,
+    /// and no new boost can start. A no-op when there is no leftover boost.
+    /// </summary>
+    public void RecoverLeftoverBoostForUninstall()
+    {
+        _exiting = true;
+        lock (_lock)
+        {
+            RecoverBoostStateFromCrash();
+            RestoreMultimediaProfile();
+            ResumeIndexing();
+        }
     }
 }

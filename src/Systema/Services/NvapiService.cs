@@ -308,8 +308,9 @@ public class NvapiService
     /// As above, but <paramref name="present"/> reports whether the value came from the driver or
     /// is our fallback. Callers must not treat a fallback as evidence of anything — doing so let a
     /// default re-add a mode the GPU-architecture filter had just excluded.
+    /// <paramref name="quiet"/> skips the per-read log line, for the laptop check that runs every minute.
     /// </summary>
-    public uint GetPowerMode(out bool present)
+    public uint GetPowerMode(out bool present, bool quiet = false)
     {
         present = false;
         try
@@ -336,15 +337,17 @@ public class NvapiService
                         // Not written to the base profile — the card is on NVIDIA's own default,
                         // which is Optimal power. Logged so a machine that clearly HAS a mode
                         // chosen in the NVIDIA app but reads as unset is diagnosable.
-                        _log.Info("NvapiService",
-                                  $"PREFERRED_PSTATE not set in base profile (status {st}) — assuming Optimal power (NVIDIA's default)");
+                        if (!quiet)
+                            _log.Info("NvapiService",
+                                      $"PREFERRED_PSTATE not set in base profile (status {st}) — assuming Optimal power (NVIDIA's default)");
                         return PStateOptimalPower;
                     }
 
                     uint v = BitConverter.ToUInt32(s.currentValue, 0);
                     present = true;
-                    _log.Info("NvapiService",
-                              $"PREFERRED_PSTATE read: {v} (predefined={s.isCurrentPredefined})");
+                    if (!quiet)
+                        _log.Info("NvapiService",
+                                  $"PREFERRED_PSTATE read: {v} (predefined={s.isCurrentPredefined})");
                     return v;
                 }
                 finally { destroy(session); }

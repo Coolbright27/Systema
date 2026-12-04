@@ -47,6 +47,21 @@ public sealed partial class TaskSleepService : IDisposable
 
     private Thread?           _monitorThread;
     private volatile bool     _running;
+
+    // Instant wake: signalled the moment a different app comes to the front, so the engine runs its
+    // pass then instead of up to a second later (WaitForNextPass, TaskSleep/ForegroundWatcher.cs).
+    private readonly AutoResetEvent _appInFrontChanged = new(false);
+    private ForegroundWatcher?      _foregroundWatcher;
+
+    // When the last pass started. A much longer gap than the 1 to 2.5 s between passes means the PC
+    // was asleep, and the nap clocks move on by it (Core/NapClocks.cs). Monitor thread only.
+    private DateTime? _lastPassAt;
+
+    // Napped apps' memory is trimmed only while memory is running low (Core/MemoryTrimRules.cs,
+    // 0.7.399). Decided once per pass by UpdateNapTrimState; monitor thread only.
+    private bool _napTrimsAllowed;
+    private bool _napTrimStateLogged;
+
     private TaskSleepSettings _settings;
     private Dictionary<string, TaskSleepAppRule> _appRules = new(StringComparer.OrdinalIgnoreCase);
     private readonly object   _settingsLock = new();
@@ -79,6 +94,11 @@ public sealed partial class TaskSleepService : IDisposable
     // baseline state. Replaces the v1.7.30 Parallel.ForEach + OpenProcess-per-PID path
     // (which cost ~200-900 ms per tick on a busy system).
     private readonly NtProcessSampler _ntSampler = new();
+
+    // "Keep busy apps awake": internet use per process, and the apps already logged as busy.
+    // Monitor thread only.
+    private readonly NetworkUsageSampler _netSampler = new();
+    private readonly HashSet<int> _busyOwnersLogged = new();
 
     // pid -> last computed CPU percentage (monitor-thread only)
     // _lastCpuPercent → ProcessState.LastCpuPercent
@@ -218,9 +238,6 @@ public sealed partial class TaskSleepService : IDisposable
     private bool    _hasECores;
     private UIntPtr _eCoreMask;
 
-    // ── P-core detection (lazy, cached) — used to pin Systema ITSELF to the fast cores ──
-    private bool    _pCoresDetected;
-    private UIntPtr _pCoreMask;   // P-cores only; Zero on a homogeneous CPU (leave affinity alone)
 
     // ── System CPU state ──────────────────────────────────────────────────────
     private long     _prevSysIdle;
@@ -646,10 +663,11 @@ public sealed partial class TaskSleepService : IDisposable
     public TaskSleepService(TaskSleepSettings settings)
     {
         _settings = settings;
-        // Pin Systema to Above-Normal (and P-cores only on hybrid CPUs) from launch, even if Task
-        // Sleep starts disabled (Start() and the per-tick re-assert only run while the monitor runs).
-        EnforceOwnPriorityAboveNormal();
-        EnforceOwnPCoreAffinity();
+        // Systema's own process priority is owned by Core.OwnProcessPriority. The engine used to
+        // pin the whole process to Above-Normal (and to the P-cores on hybrid CPUs) here and on
+        // every tick, which overrode Ghost Mode within a second and put Systema's UI and polling
+        // ahead of normal apps, on the cores a game wants. Now only the monitor thread runs Above
+        // Normal (see Start), and Windows' own scheduler decides which cores Systema runs on.
 
         // If a previous Systema instance died unclean (crash / force-quit / power loss) while it had
         // processes napped, those processes are still throttled with no live record of them. Recover
@@ -724,14 +742,14 @@ public sealed partial class TaskSleepService : IDisposable
     {
         if (_running) return;
         _running = true;
+        _lastPassAt = null;   // time with the engine switched off isn't time asleep
+        _napTrimStateLogged = false;   // say once per start whether napped apps are being trimmed
 
-        // Pin Systema's own process priority to Above-Normal so the monitor + spawn/Launch-Boost
-        // watchers get scheduled sooner and react faster to newly spawned / napping apps. On a
-        // hybrid P/E CPU, also pin Systema to the P-cores only. Both are re-asserted every tick
-        // (see Tick) so nothing can hold the priority down or move it off the P-cores.
-        if (EnforceOwnPriorityAboveNormal())
-            _log.Info("TaskSleepService", "Systema process priority pinned to Above-Normal");
-        EnforceOwnPCoreAffinity();
+        // While the engine runs, Systema stays at Normal priority even hidden in the tray (Ghost
+        // Mode would otherwise park it at Idle), so the apps it manages are handled promptly.
+        // The monitor thread below runs Above Normal within that: ahead of normal apps, like the
+        // old whole-process pin gave it, without lifting the rest of Systema with it.
+        Systema.Core.OwnProcessPriority.SetEngineRunning(true);
 
         // Detect registered 3rd-party antivirus products so their processes are protected.
         // Run on background threads — WMI can be slow and we don't want to block startup.
@@ -739,13 +757,19 @@ public sealed partial class TaskSleepService : IDisposable
         _ = System.Threading.Tasks.Task.Run(DetectRegisteredAntiviruses);
         _ = System.Threading.Tasks.Task.Run(ScanAndProtectCriticalServices);
 
+        // Above Normal inside a Normal process = base priority 9, the same effective priority it had
+        // as a Below Normal thread in the old Above Normal process.
         _monitorThread = new Thread(MonitorLoop, 8 * 1024 * 1024)
         {
             IsBackground = true,
             Name = "TaskSleep-Monitor",
-            Priority = ThreadPriority.BelowNormal
+            Priority = ThreadPriority.AboveNormal
         };
         _monitorThread.Start();
+
+        // The app you switch to wakes straight away, not on the next once-a-second pass.
+        _foregroundWatcher = new ForegroundWatcher(() => _appInFrontChanged.Set());
+        _foregroundWatcher.Start();
 
         // Arm Launch Boost if it was enabled in the persisted settings.
         TaskSleepSettings startupSettings;
@@ -760,10 +784,15 @@ public sealed partial class TaskSleepService : IDisposable
     {
         if (!_running) return;
         _running = false;
+        _foregroundWatcher?.Dispose();
+        _foregroundWatcher = null;
+        _appInFrontChanged.Set();   // the monitor loop stops waiting for its next pass right away
         StopLaunchBoost();
         _monitorThread?.Join(3000); // wait for monitor thread to exit cleanly
         _monitorThread = null;
         RestoreAll();
+        // After the restore, so waking every napped app isn't done at Idle on a busy machine.
+        Systema.Core.OwnProcessPriority.SetEngineRunning(false);   // Ghost Mode may drop to Idle again
         _lastSystemCpuPercent = 0; // reset AdaptiveTick state so next Start() samples fresh
         _log.Info("TaskSleepService", "Stopped — all processes restored");
         Notify("Task Sleep is off.");
@@ -773,6 +802,8 @@ public sealed partial class TaskSleepService : IDisposable
     {
         Stop();
         _ntSampler.Dispose();
+        _netSampler.Dispose();
+        _appInFrontChanged.Dispose();
     }
 
     // ── Monitor loop ───────────────────────────────────────────────────────────
@@ -812,8 +843,8 @@ public sealed partial class TaskSleepService : IDisposable
             {
                 // Adaptive tick: when the system is idle and nothing is throttled there
                 // is nothing to do — sleep longer to reduce the monitor's own overhead.
-                // Event-driven fast paths (foreground / minimize / audio) drive restore
-                // latency, so this tick is now primarily a reconciliation cadence.
+                // A change of the app in front brings the pass forward (WaitForNextPass), so a
+                // napped app you switch to wakes straight away instead of on this schedule.
                 TaskSleepSettings s;
                 lock (_settingsLock) { s = _settings; }
                 int sleepMs = (s.AdaptiveTick &&
@@ -821,70 +852,65 @@ public sealed partial class TaskSleepService : IDisposable
                                _throttledPids.IsEmpty)
                     ? 2500 : 1000;
 
-                Thread.Sleep(sleepMs);
+                WaitForNextPass(sleepMs);
             }
         }
     }
 
-    /// <summary>
-    /// Pins Systema's OWN process priority class to Above-Normal. Returns true if it had to set it
-    /// (i.e. it was not already Above-Normal). Re-asserting this every tick means nothing — Task
-    /// Manager, another tool, or an errant code path — can hold Systema below Above-Normal for more
-    /// than one tick. Setting one's OWN process priority is a benign, non-elevated call that touches
-    /// no other process, so it never trips SAC/Defender.
-    /// </summary>
-    private bool EnforceOwnPriorityAboveNormal()
-    {
-        try
-        {
-            IntPtr self = GetCurrentProcess();   // pseudo-handle, no close needed
-            if (GetPriorityClass(self) == ABOVE_NORMAL_PRIORITY_CLASS) return false;
-            SetPriorityClass(self, ABOVE_NORMAL_PRIORITY_CLASS);
-            return true;
-        }
-        catch { return false; }   // best-effort; priority is non-critical
-    }
+    // ── When the next pass runs ────────────────────────────────────────────────
+    // The pass runs once a second while anything is napped (every 2.5 s when the PC is idle and
+    // nothing is). A napped app you clicked used to wait for it: up to a second at Idle priority,
+    // in efficiency mode and under its CPU cap, right when you're waiting for it to open. Now a
+    // change of the app in front (TaskSleep/ForegroundWatcher.cs) runs the pass straight away, so
+    // its wake rules (Core/NapRules.cs, unchanged) wake the app then.
+
+    /// <summary>Two passes never run closer together than this, however fast you switch apps.
+    /// It also keeps each pass's CPU and network readings from being taken over too short a window.</summary>
+    private const int MinGapBetweenPassesMs = 250;
 
     /// <summary>
-    /// On a hybrid P/E-core CPU, pins Systema's OWN process to the P-cores only, so its monitor and
-    /// spawn watchers always run on the fast cores and never get parked on an E-core. No-op on a
-    /// homogeneous CPU — affinity is left at all cores (Zero mask). Re-asserted each tick (check-then-
-    /// set) so nothing moves Systema off the P-cores. Setting one's OWN affinity is benign and never
-    /// trips SAC/Defender. Returns true if it had to (re)apply the mask.
+    /// Waits <paramref name="sleepMs"/> for the next pass, or less when a different app comes to the
+    /// front while something is napped. With nothing napped an app switch has nothing to wake, so
+    /// the pass keeps its normal schedule.
     /// </summary>
-    private bool EnforceOwnPCoreAffinity()
+    private void WaitForNextPass(int sleepMs)
     {
-        UIntPtr pMask = GetOrDetectPCoreMask();
-        if (pMask == UIntPtr.Zero) return false;   // not hybrid — leave affinity at all cores
-        try
+        long passEnded = Environment.TickCount64;
+        long due       = passEnded + sleepMs;
+        while (_running)
         {
-            IntPtr self = GetCurrentProcess();
-            if (GetProcessAffinityMask(self, out UIntPtr current, out _) && current == pMask) return false;
-            SetProcessAffinityMask(self, pMask);
-            return true;
+            long left = due - Environment.TickCount64;
+            if (left <= 0) return;                                              // the scheduled pass
+            bool appInFrontChanged;
+            try   { appInFrontChanged = _appInFrontChanged.WaitOne((int)left); }
+            catch (ObjectDisposedException) { return; }                         // shutting down
+            if (!appInFrontChanged) return;                                     // the scheduled pass
+            if (!_running) return;                                              // stopping
+            if (!AnythingNapped()) continue;                                    // nothing to wake
+            long gap = passEnded + MinGapBetweenPassesMs - Environment.TickCount64;
+            if (gap > 0) Thread.Sleep((int)gap);
+            return;                                                             // wake the app now
         }
-        catch { return false; }   // best-effort; affinity is non-critical
     }
 
-    private UIntPtr GetOrDetectPCoreMask()
-    {
-        if (!_pCoresDetected)
-        {
-            _pCoresDetected = true;
-            long raw = BuildPCoreMask();
-            _pCoreMask = (UIntPtr)(ulong)raw;
-            _log.Info("TaskSleepService", raw != 0
-                ? $"P-cores detected — Systema pinned to P-core mask 0x{raw:X}"
-                : "No P/E core split — Systema affinity left at all cores.");
-        }
-        return _pCoreMask;
-    }
+    /// <summary>True while the engine has anything napped, capped, or in the middle of a brief wake.
+    /// Monitor thread only, like the state it reads.</summary>
+    private bool AnythingNapped() =>
+        !_throttledPids.IsEmpty || _napBuckets.Count > 0 || _briefWakeEndAt.Count > 0 || _trayBriefWakeEndAt.Count > 0;
 
     private void Tick()
     {
         TaskSleepSettings s;
         Dictionary<string, TaskSleepAppRule> rules;
         lock (_settingsLock) { s = _settings; rules = _appRules; }
+
+        // Time the engine wasn't running its passes (the PC asleep) doesn't count toward any nap
+        // clock (Core/NapClocks.cs). Without this, waking the PC napped every app at once, one
+        // process at a time, and fired every due brief wake together.
+        DateTime passAt = DateTime.UtcNow;
+        if (_lastPassAt is { } lastPass && NapClocks.Away(lastPass, passAt) is var away && away > TimeSpan.Zero)
+            MoveNapClocksOn(away);
+        _lastPassAt = passAt;
 
         // ── SELF-PROTECTION: Systema must NEVER throttle itself ──
         // Primary prevention is the OwnPid guard in ShouldSkip / TryThrottle / ApplyCpuCap /
@@ -897,11 +923,6 @@ public sealed partial class TaskSleepService : IDisposable
             TryRestoreProcess(OwnPid);
             RemoveCpuCap(OwnPid);
         }
-
-        // Keep Systema pinned at Above-Normal (and on the P-cores, hybrid CPUs) — re-assert if
-        // anything dropped the priority or moved it off the P-cores.
-        EnforceOwnPriorityAboveNormal();
-        EnforceOwnPCoreAffinity();
 
         // 4d. If the max-concurrent-wakes cap was reduced, expire excess active brief wakes now.
         // This runs on the monitor thread so dictionary access is safe (single-threaded tick).
@@ -966,7 +987,11 @@ public sealed partial class TaskSleepService : IDisposable
         //      the next sweep after the wake re-trims (the "re-trim after every
         //      brief wake" half of the feature — see FullyRestore / brief-wake
         //      re-nap, which reset the flag).
-        if (s.CompressDeepSleep && _throttledPids.Count > 0)
+        //      Only while memory is running low (0.7.399, UpdateNapTrimState): with plenty free, a
+        //      napped app keeps its memory and comes back faster. A napped app left untrimmed is
+        //      picked up here as soon as memory does run low.
+        UpdateNapTrimState();
+        if (s.CompressDeepSleep && _napTrimsAllowed && _throttledPids.Count > 0)
         {
             int trimmed = 0;
             foreach (int pid in _throttledPids.Keys.ToList())
@@ -995,7 +1020,12 @@ public sealed partial class TaskSleepService : IDisposable
 
         // 2. Get all processes + foreground protection set
         uint foregroundPid = GetForegroundPid();
-        var  protectedPids = BuildProtectedSet(foregroundPid, s.ActOnForegroundChildren);
+        // ONE process-tree snapshot for the whole tick, taken the first time a step needs it. Every
+        // step used to take its own: up to five per tick (the foreground's children, the two
+        // descendant walks and the two parent maps below), about 4 ms each with 230 processes on a
+        // quiet PC and three times that while the PC is busy.
+        var  processTree   = new Lazy<ProcessTree>(TakeProcessTree, LazyThreadSafetyMode.None);
+        var  protectedPids = BuildProtectedSet(foregroundPid, s.ActOnForegroundChildren, processTree);
 
         Process[] all;
         try { all = Process.GetProcesses(); }
@@ -1129,7 +1159,7 @@ public sealed partial class TaskSleepService : IDisposable
             if (subtreeRoots.Count > 0)
             {
                 var subtree = new HashSet<int>(subtreeRoots);
-                ExpandWithDescendants(subtreeRoots, subtree);
+                processTree.Value.AddDescendants(subtree);
                 foreach (int dpid in subtree)
                     protectedPids.Add(dpid);
             }
@@ -1161,15 +1191,26 @@ public sealed partial class TaskSleepService : IDisposable
         if (s.HiddenNapEnabled && hiddenPids.Count > 0)
         {
             var hiddenFamily = new HashSet<int>(hiddenPids);
-            ExpandWithDescendants(hiddenPids, hiddenFamily);
+            processTree.Value.AddDescendants(hiddenFamily);
             hiddenFamily.ExceptWith(visibleOnMonitorPids);   // never nap a still-visible child
             hiddenPids.UnionWith(hiddenFamily);
             minimizedPids.UnionWith(hiddenFamily);
         }
 
-        // Build parent→child map for child process napping (minimize/tray/hidden nap)
-        Dictionary<int, int> parentMap = (s.MinimizeNapEnabled || s.TrayNapEnabled || s.HiddenNapEnabled)
-            ? BuildParentMap() : new Dictionary<int, int>();
+        // The apps this pass sees (TaskSleep/AppGroups.cs): each process's app is its top process,
+        // climbing only through the same app (Core/AppGroupRules.cs), and everything under it.
+        // Every nap takes a whole app, and busy and idle are asked of the whole app (0.7.397).
+        var byId = new Dictionary<int, Process>(all.Length);
+        foreach (var p in all) { try { byId[p.Id] = p; } catch { } }
+        var apps = new AppGroups(processTree, pid => ResolveAppRootPid(pid, processTree.Value.ParentOf, byId,
+                                                                       visibleOnMonitorPids, (int)foregroundPid));
+
+        // The apps whose window decides when they nap: minimized, hidden or in the tray. Their other
+        // processes wait for that window's nap and go down with it, instead of napping one by one on
+        // their own clocks (the "Naps with its app" gate). Windows' own processes aren't apps.
+        var windowApps = new HashSet<int>();
+        foreach (int ownerPid in minimizedPids.Concat(trayPids))
+            if (IsNappableAppOwner(ownerPid, byId)) windowApps.UnionWith(apps.AppOf(ownerPid));
 
         // 3. Collect per-process CPU samples (QUERY_LIMITED access only)
         var cpuMap = SampleAllProcessCpu(all);
@@ -1181,23 +1222,58 @@ public sealed partial class TaskSleepService : IDisposable
         //  earlier, above the visible-on-monitor protection, so a fully-covered app isn't protected as
         //  "visible" before hidden-nap can act on it.)
 
-        // 4b-2. "Keep busy apps awake": if a minimized / tray app's WHOLE TREE is over the busy CPU
-        // threshold it's likely still doing work the user backgrounded — keep its ENTIRE tree awake
-        // across every nap path (and wake it if it's already napped). OFF by default. Whole-tree is
-        // essential: a multi-process app keeps the window owner near-idle while a content child does
-        // the work, and without this its idle children would still get background/idle/tray-napped
-        // while the busy child ran on uncapped — the "half-napped, not capping" bug.
+        // 4b-2. "Keep busy apps awake" (Core/BusyAppRules.cs): a minimized / hidden / tray app
+        // whose WHOLE TREE is using the internet (while "Internet usage wakes apps" is on, at least
+        // the amount picked), or 80% of a CPU core, is still doing work the user backgrounded (a
+        // download, a sync, an export). Its ENTIRE tree stays awake across every nap path, and wakes
+        // if it's already napped. Whole-tree is essential: a multi-process app keeps the window
+        // owner near-idle while a content child does the work, and without this its idle children
+        // would still get background/idle/tray-napped while the busy child ran on uncapped — the
+        // "half-napped, not capping" bug.
         HashSet<int> busyAwakePids = new();
         if (s.SkipBusyMinimizedApps)
         {
+            // The whole app, from its top process down, once per app: the window can belong to a
+            // child process, and its parent or a sibling may be the one doing the work.
+            var trees      = new List<(int Owner, List<int> Tree)>();
+            var candidates = new HashSet<int>();
+            var appsSeen   = new HashSet<int>();
             foreach (int ownerPid in minimizedPids.Concat(trayPids))
             {
-                var tree = AppTreePids(ownerPid, parentMap);
-                double treeCpu = 0;
-                foreach (int p in tree) if (cpuMap.TryGetValue(p, out double c)) treeCpu += c;
-                if (treeCpu <= s.BusyMinimizedCpuThresholdPercent) continue;
+                if (!IsNappableAppOwner(ownerPid, byId) || !appsSeen.Add(apps.TopOf(ownerPid))) continue;
+                var tree = apps.AppOf(ownerPid);
+                trees.Add((ownerPid, tree));
+                candidates.UnionWith(tree);
+            }
+
+            // Internet use is the signal that still works on an app that's already capped: its
+            // download keeps moving bytes, even while its CPU can't climb past the cap. It's a lazy
+            // fact: measured once per check for all these apps, and only when the internet rule
+            // asks for it, so with "Internet usage wakes apps" off it's never measured.
+            var internet   = new Lazy<Dictionary<int, double>>(() => _netSampler.Sample(candidates));
+            double wakeAt  = BusyAppRules.WakeAtBytesPerSecond(s.InternetUsageWakeKBps);
+            var busyOwners = new HashSet<int>();
+            foreach (var (ownerPid, tree) in trees)
+            {
+                double cpuPercent = 0;
+                foreach (int p in tree)
+                    if (cpuMap.TryGetValue(p, out double c)) cpuPercent += c;
+                var bytesPerSecond = new Lazy<double>(() => tree.Sum(p => internet.Value.GetValueOrDefault(p)));
+                double cores = BusyAppRules.CoresFromPercentOfAll(cpuPercent, Environment.ProcessorCount);
+                var busy = BusyAppRules.Decide(new BusyAppFacts(cores, s.InternetUsageWakesApps, wakeAt, bytesPerSecond));
+                if (busy.Action != BusyAppAction.KeepAwake) continue;
+
+                busyOwners.Add(ownerPid);
+                if (_busyOwnersLogged.Add(ownerPid))   // once per busy spell
+                    _log.Info("TaskSleepService",
+                        $"Keep busy apps awake: {(_processNames.TryGetValue(ownerPid, out var nm) ? nm : "PID " + ownerPid)} " +
+                        $"(PID {ownerPid}): {busy.Rule} (" +
+                        (bytesPerSecond.IsValueCreated ? $"{bytesPerSecond.Value / 1024:F0} KB/s, " : "") +
+                        $"{cores:F2} cores), kept awake");
                 foreach (int p in tree) busyAwakePids.Add(p);
             }
+            _busyOwnersLogged.IntersectWith(busyOwners);   // one that settled is logged again next time
+
             // Wake any member that's currently napped — the app is busy and must be fully awake.
             foreach (int bp in busyAwakePids)
                 if (_throttledPids.ContainsKey(bp) || _napBuckets.IsNapped(bp))
@@ -1354,7 +1430,7 @@ public sealed partial class TaskSleepService : IDisposable
             if (!hiddenPids.Contains(vp)) wakeSeeds.Add(vp);
         if (wakeSeeds.Count > 0)
         {
-            var childToParent = BuildParentMap();                 // child → parent (full snapshot)
+            var childToParent = processTree.Value.ParentOf;              // child → parent (this tick's snapshot)
             var childrenOf = new Dictionary<int, List<int>>();    // parent → children
             foreach (var kv in childToParent)
             {
@@ -1422,8 +1498,8 @@ public sealed partial class TaskSleepService : IDisposable
 
         // Every process goes through the nap GATES, then the first nap TRIGGER that applies:
         // TaskSleepService.NapTriggers.cs, one ordered list of each.
-        var napCtx = new NapTickContext(s, rules, all, parentMap, cpuMap, protectedPids, audioPids,
-                                        minimizedPids, hiddenPids, trayPids, busyAwakePids);
+        var napCtx = new NapTickContext(s, rules, all, byId, apps, cpuMap, protectedPids, audioPids,
+                                        minimizedPids, hiddenPids, trayPids, busyAwakePids, windowApps);
         foreach (var proc in all)
         {
             try
@@ -1488,27 +1564,19 @@ public sealed partial class TaskSleepService : IDisposable
 
         // 6d. New-child sweep — a napped app that spawns a child AFTER it was napped
         //     (Steam download worker, a new browser/Electron renderer, an updater
-        //     child) would otherwise run completely uncapped. Re-scan each currently
-        //     NAPPED parent for new children and bring them under the same nap throttle
-        //     + cap. NapChildProcesses skips children already throttled, so this only
-        //     catches the new ones. Parents mid-brief-wake aren't in _throttledPids, so
-        //     they're correctly skipped (their children are handled via SetNapChildCaps).
-        //     Runs unconditionally so a hidden app's tree stays fully napped as it spawns
-        //     new renderers — the "nap all of it" half of the atomic nap/restore.
-        // Built once — ResolveAppRootPid needs to look processes up per ascent step.
-        var byIdForRoot = new Dictionary<int, Process>();
-        foreach (var p in all) { try { byIdForRoot[p.Id] = p; } catch { } }
-
-        foreach (int parentPid in _throttledPids.Keys.ToList())
+        //     child) would otherwise run completely uncapped. Re-scan the whole app of every
+        //     process that was napped in its own right (not as part of another's app), whichever
+        //     rule napped it, and bring the new ones under the same nap throttle + cap.
+        //     NapAppProcesses skips what's already throttled, so this only catches the new ones.
+        //     Owners mid-brief-wake aren't in _throttledPids, so they're correctly skipped (their
+        //     app is handled via SetNapChildCaps). Before 0.7.397 only minimized and tray naps
+        //     were swept, so an app napped as unused or idle ran its new tabs at full speed.
+        foreach (int ownerPid in _throttledPids.Keys.ToList())
         {
-            if (!_napBuckets.Is(parentPid, NapReason.Minimized) && !_napBuckets.Is(parentPid, NapReason.Tray)) continue;
-
-            // Re-root at the app's TOP process rather than at whichever process owns the window,
-            // so a parent and its sibling helpers go down with it (see ResolveAppRootPid).
-            int appRoot = ResolveAppRootPid(parentPid, parentMap, byIdForRoot,
-                                            visibleOnMonitorPids, (int)foregroundPid);
-            NapChildProcesses(appRoot, all, parentMap, protectedPids, audioPids, s, rules,
-                              includeRoot: appRoot != parentPid, ownerPid: parentPid);
+            if (TryState(ownerPid, out var ownSt) && ownSt.NapChildParent.HasValue) continue;   // part of another's app
+            if (!byId.ContainsKey(ownerPid)) continue;
+            NapAppProcesses(apps.AppOf(ownerPid), ownerPid, byId, protectedPids, audioPids, s, rules,
+                            maxThrottle: NapsWithEveryLever(_napBuckets.Get(ownerPid)));
         }
 
         // 7. Re-enforce: re-apply throttle if a process raised its own priority back
@@ -1902,8 +1970,10 @@ public sealed partial class TaskSleepService : IDisposable
             if (changed)
             {
                 // Immediately reclaim the process's physical RAM pages so the OS can
-                // give them to the foreground app without waiting for the pager.
-                if (s.TrimWorkingSet) TrimProcessWorkingSet(handle);
+                // give them to the foreground app without waiting for the pager. Only while
+                // memory is running low (0.7.399, UpdateNapTrimState): otherwise the app keeps
+                // its memory and comes back faster, and the 4f sweep trims it if memory runs low.
+                if (s.TrimWorkingSet && _napTrimsAllowed) TrimProcessWorkingSet(handle);
 
                 // Apply (or tighten) the kernel CPU cap via Job Object.
                 // If a cap is already attached (e.g. we're re-napping after a brief wake,
@@ -2179,8 +2249,10 @@ public sealed partial class TaskSleepService : IDisposable
             SetNapChildCaps(pid, s.NappedCpuCapPercent);
 
         // Nap memory compression: the brief wake faulted pages back in; push them straight back
-        // to standby so Windows can re-compress. Applies to regular nap and deep sleep alike.
-        if (s.CompressDeepSleep)
+        // to standby so Windows can re-compress. Applies to regular nap and deep sleep alike, and
+        // only while memory is running low (0.7.399); left untrimmed, the 4f sweep picks it up
+        // if memory runs low later.
+        if (s.CompressDeepSleep && _napTrimsAllowed)
         {
             TrimWorkingSetByPid(pid, rn ?? fallbackName);
             StateFor(pid).DeepSleepTrimmed = true;
@@ -2611,8 +2683,14 @@ public sealed partial class TaskSleepService : IDisposable
     // ── Foreground process tree ────────────────────────────────────────────────
 
     /// <summary>
+    /// The tick's one process-tree snapshot (see <see cref="ProcessTree"/>). Empty when the
+    /// snapshot fails, which every step treats as "no children found", as before.
+    /// </summary>
+    private static ProcessTree TakeProcessTree() => new(BuildParentMap());
+
+    /// <summary>
     /// Builds a map of child PID → parent PID using a single Toolhelp32 snapshot.
-    /// Used to nap child processes when their parent is minimize/tray-napped.
+    /// The tick reads it through <see cref="TakeProcessTree"/>, once per tick.
     /// </summary>
     private static Dictionary<int, int> BuildParentMap()
     {
@@ -2634,59 +2712,11 @@ public sealed partial class TaskSleepService : IDisposable
         return map;
     }
 
-    /// <summary>
-    /// Every PID in an app's process tree — the given root + all descendants (BFS over the
-    /// child→parent map). Used to keep / nap / wake an app as a unit.
-    /// </summary>
-    private static List<int> AppTreePids(int rootPid, Dictionary<int, int> parentMap)
-    {
-        // Invert child → parent into parent → children for a downward BFS.
-        var childrenOf = new Dictionary<int, List<int>>();
-        foreach (var kv in parentMap)
-        {
-            if (!childrenOf.TryGetValue(kv.Value, out var lst)) childrenOf[kv.Value] = lst = new List<int>();
-            lst.Add(kv.Key);
-        }
-
-        var result = new List<int>();
-        var seen   = new HashSet<int> { rootPid };
-        var queue  = new Queue<int>();
-        queue.Enqueue(rootPid);
-        while (queue.Count > 0)
-        {
-            int cur = queue.Dequeue();
-            result.Add(cur);
-            if (childrenOf.TryGetValue(cur, out var kids))
-                foreach (int k in kids) if (seen.Add(k)) queue.Enqueue(k);
-        }
-        return result;
-    }
 
     /// <summary>
-    /// Total CPU% across an app's whole process tree (root + every descendant). Multi-process apps
-    /// keep the window-owner process near-idle while a content/GPU child does the work, so the
-    /// owner's own CPU is NOT a reliable "is the app busy" signal — the busy-app check needs the
-    /// tree total.
-    /// </summary>
-    private static double AppTreeCpu(int rootPid, Dictionary<int, double> cpuMap, Dictionary<int, int> parentMap)
-    {
-        double total = 0;
-        foreach (int pid in AppTreePids(rootPid, parentMap))
-            if (cpuMap.TryGetValue(pid, out double c)) total += c;
-        return total;
-    }
-
-    /// <summary>
-    /// Naps the ENTIRE descendant tree of a newly-napped parent (minimize/tray nap), so the
-    /// whole app goes down as a unit instead of trickling process-by-process — the
-    /// "it didn't nap all of Firefox" symptom. Walks the full tree (not just direct children)
-    /// because Chromium/Firefox/Electron nest renderers a few levels deep. Members are skipped
-    /// if foreground-protected, playing audio, whitelisted, or already napped. Restored
-    /// together via <see cref="RestoreNapChildren"/> and the full-app wake sweep.
-    /// </summary>
-    /// <summary>
-    /// Walks UP from the window-owning process to the top-most process that still belongs to the
-    /// same app, and returns it (or the pid itself when it is already the root).
+    /// Walks UP from a process to the top-most process that still belongs to the same app, and
+    /// returns it (or the pid itself when it is already the top). The app is that process and
+    /// everything under it (<see cref="AppGroups"/>).
     ///
     /// Why: the nap tree used to be rooted at whichever process owns the window, and every walk
     /// went DOWNWARD from there. That is correct only when the window owner is also the app's top
@@ -2696,7 +2726,9 @@ public sealed partial class TaskSleepService : IDisposable
     ///
     /// Ascent is deliberately paranoid. It stops at anything the user can see, anything the OS
     /// owns, or anything we could not throttle anyway, so it can never climb into the shell:
-    /// explorer.exe is in the system whitelist and most user apps are launched by it.
+    /// explorer.exe is in the system whitelist and most user apps are launched by it. Since
+    /// 0.7.397 it also stops where a DIFFERENT app begins (Core/AppGroupRules.cs): a browser opened
+    /// from a link in Discord is Discord's child, and climbing into Discord napped Discord with it.
     /// </summary>
     private int ResolveAppRootPid(int pid, Dictionary<int, int> parentMap,
         Dictionary<int, Process> byId, HashSet<int> visiblePids, int foregroundPid)
@@ -2707,77 +2739,146 @@ public sealed partial class TaskSleepService : IDisposable
             if (!parentMap.TryGetValue(cur, out int parent)) break;
             if (parent <= 4 || parent == OwnPid || parent == cur) break;
             if (!byId.TryGetValue(parent, out var pproc)) break;      // parent already exited
+            if (!byId.TryGetValue(cur, out var cproc)) break;
             // Never ascend into something on screen or in front of the user.
             if (parent == foregroundPid || visiblePids.Contains(parent)) break;
             // Never ascend into the OS: shell, Windows binaries, elevated, or service accounts.
             if (IsSystemProcess(pproc) || IsWindowsSystemBinary(parent) ||
                 IsElevatedOrSystemProcess(parent) || IsServiceAccount(parent)) break;
+            // Never ascend into a different app.
+            if (!IsSameApp(cproc, pproc)) break;
             cur = parent;
         }
         return cur;
     }
 
-    /// <param name="parentPid">Where to WALK the tree from (the app root).</param>
-    /// <param name="ownerPid">
-    /// Who OWNS the resulting naps — defaults to parentPid. These differ once the tree is
-    /// re-rooted upward: discovery starts at the app root, but every napped member is still
-    /// tagged to the window-owning process, because that is the pid carrying the Minimized/Tray
-    /// reason and therefore the one whose restore (and the orphan sweep in 6c) releases them.
-    /// Tagging them to the root instead would strand the root and its siblings napped forever,
-    /// since nothing ever un-naps the root directly.
-    /// </param>
-    private void NapChildProcesses(int parentPid, Process[] all, Dictionary<int, int> parentMap,
-        HashSet<int> protectedPids, HashSet<int> audioPids, TaskSleepSettings s,
-        Dictionary<string, TaskSleepAppRule> rules, bool includeRoot = false, int? ownerPid = null)
+    /// <summary>Whether a parent is still the same app as its child: Core/AppGroupRules.cs decides,
+    /// from their names, the engine's app families and (only if those don't) where each is installed.</summary>
+    private bool IsSameApp(Process child, Process parent)
     {
-        int owner = ownerPid ?? parentPid;
-        // Build parent → children once, then BFS the whole subtree under parentPid.
-        var childrenOf = new Dictionary<int, List<int>>();
-        foreach (var kv in parentMap)
-        {
-            if (!childrenOf.TryGetValue(kv.Value, out var lst)) childrenOf[kv.Value] = lst = new List<int>();
-            lst.Add(kv.Key);
-        }
-        var descendants = new HashSet<int>();
-        var queue = new Queue<int>();
-        queue.Enqueue(parentPid);
-        while (queue.Count > 0)
-        {
-            int cur = queue.Dequeue();
-            if (childrenOf.TryGetValue(cur, out var kids))
-                foreach (int k in kids)
-                    if (descendants.Add(k)) queue.Enqueue(k);
-        }
-        // When the tree was re-rooted upward, the root itself is part of the app and must nap too.
-        // It still passes through ShouldSkip/TryThrottle below, so every existing guard applies.
-        if (includeRoot) descendants.Add(parentPid);
-        if (descendants.Count == 0) return;
+        string childName, parentName;
+        try { childName = child.ProcessName; parentName = parent.ProcessName; }
+        catch { return false; }   // one of them exited
+        bool family = IsAppFamilyMatch(childName, GetAppFamilyBaseName(parentName))
+                   || IsAppFamilyMatch(parentName, GetAppFamilyBaseName(childName));
+        return SameAppRules.Decide(new SameAppFacts(
+            ChildName:  childName,
+            ParentName: parentName,
+            SameFamily: family,
+            ChildPath:  new(() => CachedImagePath(child.Id)),
+            ParentPath: new(() => CachedImagePath(parent.Id)))).SameApp;
+    }
 
-        var byId = new Dictionary<int, Process>();
-        foreach (var p in all) { try { byId[p.Id] = p; } catch { } }
+    /// <summary>A process's executable path, read once and kept for as long as the process runs
+    /// (a path can't change). Null when it can't be read.</summary>
+    private string? CachedImagePath(int pid)
+    {
+        var st = StateFor(pid);
+        if (!st.ImagePathRead)
+        {
+            st.ImagePath     = GetProcessImagePath(pid);
+            st.ImagePathRead = true;
+        }
+        return st.ImagePath;
+    }
 
-        foreach (int childId in descendants)
+    /// <summary>
+    /// Naps the rest of an app along with the process a nap rule picked up (the owner): its top
+    /// process and every process under it (<see cref="AppGroups.AppOf"/>). Each still passes the
+    /// skip rules first, so anything protected on its own (a game, audio, a Windows process) stays
+    /// awake. Every napped member is tagged to the owner, because the owner carries the nap's reason
+    /// and its wake (and the orphan sweep in 6c) is what releases them. Tagging them to the top
+    /// process instead would strand them, since nothing wakes a member directly.
+    /// </summary>
+    /// <param name="maxThrottle">Nap them exactly as the owner was napped: every lever for a minimized,
+    /// hidden or tray nap; the user's chosen levers for the others.</param>
+    private void NapAppProcesses(IEnumerable<int> app, int ownerPid, Dictionary<int, Process> byId,
+        HashSet<int> protectedPids, HashSet<int> audioPids, TaskSleepSettings s,
+        Dictionary<string, TaskSleepAppRule> rules, bool maxThrottle)
+    {
+        foreach (int memberId in app)
         {
             try
             {
-                if (childId == owner) continue;                      // the owner is napped already
-                if (_throttledPids.ContainsKey(childId)) continue;
-                if (!byId.TryGetValue(childId, out var child)) continue;
-                if (ShouldSkip(child, protectedPids, s, rules, audioPids)) continue;
+                if (memberId == ownerPid) continue;                   // the owner is napped already
+                if (_throttledPids.ContainsKey(memberId)) continue;
+                if (!byId.TryGetValue(memberId, out var member)) continue;
+                if (ShouldSkip(member, protectedPids, s, rules, audioPids)) continue;
 
-                if (TryThrottle(child, s, rules, forceMaxThrottle: true))
+                if (TryThrottle(member, s, rules, forceMaxThrottle: maxThrottle))
                 {
-                    var childSt = StateFor(child.Id);
-                    childSt.NapChildParent = owner;
-                    childSt.NapSince ??= DateTime.UtcNow; // deep-sleep timer
-                    double childCpu = childSt.LastCpuPercent ?? 0;
-                    childSt.CpuAtThrottle = childCpu;
-                    childSt.ThrottledAt = DateTime.UtcNow;
-                    AddEvent(child.ProcessName, child.Id, "Child Nap", "app hidden — napping tree");
+                    var memberSt = StateFor(member.Id);
+                    memberSt.NapChildParent = ownerPid;
+                    memberSt.NapSince ??= DateTime.UtcNow; // deep-sleep timer
+                    memberSt.CpuAtThrottle = memberSt.LastCpuPercent ?? 0;
+                    memberSt.ThrottledAt = DateTime.UtcNow;
+                    AddEvent(member.ProcessName, member.Id, "Child Nap", "napping with its app");
                 }
             }
-            catch (Exception ex) { _log.Warn("TaskSleepService", $"NapChildProcesses: failed for child PID {childId}: {ex.Message}"); }
+            catch (Exception ex) { _log.Warn("TaskSleepService", $"NapAppProcesses: failed for PID {memberId}: {ex.Message}"); }
         }
+    }
+
+    /// <summary>True when a nap with this reason uses every lever, whatever the user's settings.</summary>
+    private static bool NapsWithEveryLever(NapReason? reason) => reason is NapReason.Minimized or NapReason.Tray;
+
+    /// <summary>
+    /// A process whose app the window nap rules can put to sleep: not one of Windows' own, not
+    /// security software, not a game. Only such a window's app makes its other processes wait for
+    /// it (the "Naps with its app" gate); a tray process of Windows' would otherwise hold back every
+    /// app it ever started.
+    /// </summary>
+    private bool IsNappableAppOwner(int pid, Dictionary<int, Process> byId)
+    {
+        if (pid <= 4 || pid == OwnPid || !byId.TryGetValue(pid, out var proc)) return false;
+        try
+        {
+            return !IsSystemProcess(proc) && !IsWindowsSystemBinary(pid) && !IsElevatedOrSystemProcess(pid)
+                && !IsServiceAccount(pid) && !IsSecurityCritical(proc.ProcessName) && !IsGameProcess(proc);
+        }
+        catch { return false; }   // it exited
+    }
+
+    /// <summary>
+    /// Decides, once per pass, whether napped apps' memory is trimmed: only while memory is running
+    /// low, more than 70% in use, and until it's back under 65% (Core/MemoryTrimRules.cs). With
+    /// plenty free, a trimmed app only has to pull its memory back before it can do anything, so it
+    /// came back slower for nothing. Logged only when the answer changes.
+    /// </summary>
+    private void UpdateNapTrimState()
+    {
+        int inUse = GetMemoryInUsePercent();
+        var d = MemoryTrimRules.Decide(new MemoryTrimFacts(inUse, MemoryTrimRules.NapTrimAbovePercent, TrimmingNow: _napTrimsAllowed));
+        if (d.Trim != _napTrimsAllowed || !_napTrimStateLogged)
+        {
+            _log.Info("TaskSleepService", d.Trim
+                ? $"Memory is running low ({inUse}% in use): napped apps' memory is trimmed until it's back under " +
+                  $"{MemoryTrimRules.NapTrimAbovePercent - MemoryTrimRules.StopBelowMargin}%"
+                : $"Napped apps keep their memory, so they come back faster: {inUse}% of memory is in use, and it's " +
+                  $"only trimmed above {MemoryTrimRules.NapTrimAbovePercent}% ({d.Rule})");
+            _napTrimStateLogged = true;
+        }
+        _napTrimsAllowed = d.Trim;
+    }
+
+    /// <summary>
+    /// Moves every nap clock on by the time the engine was away, so the time the PC spent asleep
+    /// doesn't count as time an app went unused (Core/NapClocks.cs): when it was last in front, how
+    /// long it has been idle or over its quota, its grace periods and its next brief wake.
+    /// </summary>
+    private void MoveNapClocksOn(TimeSpan away)
+    {
+        foreach (var st in _state.Values)
+        {
+            st.LastForegroundAt   = NapClocks.MovedOn(st.LastForegroundAt, away);
+            st.IdleSince          = NapClocks.MovedOn(st.IdleSince, away);
+            st.OverThresholdSince = NapClocks.MovedOn(st.OverThresholdSince, away);
+        }
+        foreach (var clocks in new[] { _minimizeGraceSince, _trayGraceSince, _nextBriefWakeAt, _trayNextBriefWakeAt })
+            foreach (int pid in clocks.Keys.ToList())
+                clocks[pid] += away;
+        _log.Info("TaskSleepService",
+            $"Back after {NapClocks.Describe(away)} away, most likely asleep: nap timers moved on by that much, so the time away doesn't count as time unused.");
     }
 
     /// <summary>
@@ -2831,7 +2932,9 @@ public sealed partial class TaskSleepService : IDisposable
         return pid;
     }
 
-    private static HashSet<int> BuildProtectedSet(uint foregroundPid, bool actOnChildren)
+    /// <summary>The app in front plus every process it started (unless "act on its children" is on).
+    /// Reads the tick's one process-tree snapshot.</summary>
+    private static HashSet<int> BuildProtectedSet(uint foregroundPid, bool actOnChildren, Lazy<ProcessTree> tree)
     {
         var set = new HashSet<int>();
         if (foregroundPid == 0) return set;
@@ -2839,32 +2942,7 @@ public sealed partial class TaskSleepService : IDisposable
 
         if (actOnChildren) return set;
 
-        try
-        {
-            var entries = new List<(int Pid, int ParentPid)>();
-            IntPtr snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if (snap == IntPtr.Zero || snap == new IntPtr(-1)) return set;
-
-            try
-            {
-                var e = new PROCESSENTRY32 { dwSize = (uint)Marshal.SizeOf<PROCESSENTRY32>() };
-                if (Process32First(snap, ref e))
-                    do { entries.Add(((int)e.th32ProcessID, (int)e.th32ParentProcessID)); }
-                    while (Process32Next(snap, ref e));
-            }
-            finally { CloseHandle(snap); }
-
-            bool changed = true;
-            while (changed)
-            {
-                changed = false;
-                foreach (var (pid, parentPid) in entries)
-                    if (set.Contains(parentPid) && set.Add(pid))
-                        changed = true;
-            }
-        }
-        catch (Exception ex) { _log.Warn("TaskSleepService", $"GetForegroundDescendants failed: {ex.Message}"); }
-
+        tree.Value.AddDescendants(set);
         return set;
     }
 
@@ -3161,40 +3239,6 @@ public sealed partial class TaskSleepService : IDisposable
         return fallback;
     }
 
-    /// <summary>
-    /// Given a set of root PIDs, walks the process tree via CreateToolhelp32Snapshot
-    /// and adds all descendant PIDs to the <paramref name="target"/> set.
-    /// </summary>
-    private void ExpandWithDescendants(HashSet<int> rootPids, HashSet<int> target)
-    {
-        try
-        {
-            var entries = new List<(int Pid, int ParentPid)>();
-            IntPtr snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if (snap == IntPtr.Zero || snap == new IntPtr(-1)) return;
-
-            try
-            {
-                var e = new PROCESSENTRY32 { dwSize = (uint)Marshal.SizeOf<PROCESSENTRY32>() };
-                if (Process32First(snap, ref e))
-                    do { entries.Add(((int)e.th32ProcessID, (int)e.th32ParentProcessID)); }
-                    while (Process32Next(snap, ref e));
-            }
-            finally { CloseHandle(snap); }
-
-            // BFS: walk until no new children found
-            bool changed = true;
-            while (changed)
-            {
-                changed = false;
-                foreach (var (pid, parentPid) in entries)
-                    if (target.Contains(parentPid) && target.Add(pid))
-                        changed = true;
-            }
-        }
-        catch (Exception ex) { _log.Warn("TaskSleepService", $"ExpandWithDescendants failed: {ex.Message}"); }
-    }
-
     // ── Beta: Process group awareness ────────────────────────────────────────
 
     /// <summary>
@@ -3269,6 +3313,13 @@ public sealed partial class TaskSleepService : IDisposable
     {
         ["EpicGamesLauncher"] = "Epic",
         ["EpicWebHelper"]     = "Epic",
+        // The Xbox app: Start opens XboxPcAppCE, which hands work to its helper XboxPcAppFT (the
+        // app's own COM server) and its tray icon XboxPcTray. Matched by "XboxPcAppCE" alone, the
+        // helper never shared the app's name and stayed napped while you used the app.
+        ["XboxPcAppCE"]       = "XboxPc",
+        ["XboxPcApp"]         = "XboxPc",
+        ["XboxPcAppFT"]       = "XboxPc",
+        ["XboxPcTray"]        = "XboxPc",
         ["ChatGPT"]           = "ChatGPT",
         ["firefox"]           = "firefox",
         ["chrome"]            = "chrome",
@@ -3283,7 +3334,7 @@ public sealed partial class TaskSleepService : IDisposable
     /// SystemHelper, Service, Helper, Crashpad, CrashHelper, etc.) to get the root.
     /// Returns the process name itself if no suffix is found (minimum 4 chars).
     /// </summary>
-    private static string GetAppFamilyBaseName(string processName)
+    internal static string GetAppFamilyBaseName(string processName)
     {
         if (AppFamilyOverrides.TryGetValue(processName, out string? over))
             return over;
@@ -3316,7 +3367,7 @@ public sealed partial class TaskSleepService : IDisposable
     /// A match occurs when the process name starts with the base name (case-insensitive)
     /// and the base is at least 4 characters long.
     /// </summary>
-    private static bool IsAppFamilyMatch(string processName, string baseName)
+    internal static bool IsAppFamilyMatch(string processName, string baseName)
     {
         if (baseName.Length < 4) return false;
         return processName.StartsWith(baseName, StringComparison.OrdinalIgnoreCase);
@@ -3699,7 +3750,10 @@ public sealed partial class TaskSleepService : IDisposable
             bool prot      = protectedPids.Contains(topPid);
             bool briefWake = _briefWakeEndAt.ContainsKey(topPid) || _trayBriefWakeEndAt.ContainsKey(topPid);
             string? skip = TryState(topPid, out var skDg) ? skDg.SkipReason : null;
-            _log.Info("TaskSleepService",
+            // Logged when the hog or its state changes, not every 20 s while it stays the same
+            // (MsMpEng alone filled the log with it). The CPU figure is the first sighting's.
+            _log.InfoWhenChanged("TaskSleepService", "cpu-cap-diag",
+                $"{topPid}|{napped}|{hasCap}|{sentinel}|{prot}|{briefWake}|{skip}|{s.NappedCpuCapPercent}|{s.NappedCpuCapEnabled}",
                 $"CPU-CAP DIAG: top hog {topName ?? "?"} (PID {topPid}) at {topCpu:F0}% of total — " +
                 $"napped={napped} hardCap={hasCap} capSentinel={sentinel} foregroundProtected={prot} " +
                 $"briefWake={briefWake} skipReason={skip ?? "(none)"} napCap={s.NappedCpuCapPercent}% capEnabled={s.NappedCpuCapEnabled}");
@@ -3790,9 +3844,6 @@ public sealed partial class TaskSleepService : IDisposable
 
     // E-cores = the least powerful cores (lowest EfficiencyClass). 0 on a homogeneous CPU.
     private long BuildECoreMask() => BuildCoreMaskForClass(useMax: false);
-
-    // P-cores = the most powerful cores (highest EfficiencyClass). 0 on a homogeneous CPU.
-    private long BuildPCoreMask() => BuildCoreMaskForClass(useMax: true);
 
     private long BuildCoreMaskForClass(bool useMax)
     {

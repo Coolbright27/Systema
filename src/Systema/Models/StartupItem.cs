@@ -14,7 +14,9 @@
 
 namespace Systema.Models;
 
-public enum StartupItemSource { Registry, TaskScheduler }
+/// <summary>Where a startup entry lives: a Run key (RegistryKey says which, including the 32-bit
+/// one), a logon task, or a file in a Startup folder (RegistryKey is the file's path).</summary>
+public enum StartupItemSource { Registry, TaskScheduler, StartupFolder }
 
 /// <summary>Estimated boot-time impact of a startup program.</summary>
 public enum StartupImpact { Unknown, Low, Medium, High }

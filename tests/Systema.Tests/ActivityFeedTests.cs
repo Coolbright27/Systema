@@ -33,6 +33,7 @@ public class ActivityFeedTests
     [InlineData("BatteryPauseService", "SetChargeMode('PrimAcUse') via DellModern → OK", "Charging mode set to Always AC.")]
     [InlineData("ThermalManagementService", "SetMode('UltraPerformance') applied — BIOS now reports '(unread)'", "Thermal profile set to Ultra Performance.")]
     [InlineData("DashboardViewModel", "Auto-Pilot Mode OFF — controls unlocked", "Auto Pilot turned off. Your settings stay as they are.")]
+    [InlineData("TaskSleepViewModel", "Store apps can run in the background again (new default)", "Store apps like Phone Link and Mail can run in the background again, so you get their notifications. You can turn this off again under Systema Engine.")]
     public void LogLine_BecomesASentence(string source, string message, string expected)
     {
         var ev = ActivityFeed.Interpret(source, message);
@@ -98,6 +99,14 @@ public class ActivityFeedTests
     [InlineData("ThermalManagementService.cs", "\"SetMode('{biosValue}') applied")]
     public void ServiceStillWritesTheAnchor(string file, string anchor) =>
         Assert.Contains(anchor, Src("Services", file));
+
+    // 0.7.378: the one-time move to "Disable background Store apps" being off by default.
+    [Fact]
+    public void BackgroundAppsHandBack_StillWritesTheAnchor()
+    {
+        Assert.StartsWith("Store apps can run in the background again", Systema.ViewModels.TaskSleepViewModel.BackgroundAppsBackLine);
+        Assert.Contains("_log.Info(\"TaskSleepViewModel\", BackgroundAppsBackLine)", Src("ViewModels", "TaskSleepViewModel.cs"));
+    }
 
     [Fact]
     public void AutoPilotToggle_StillWritesTheAnchors()

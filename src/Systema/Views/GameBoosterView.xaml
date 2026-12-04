@@ -39,7 +39,7 @@
             <ctl:SettingsCard Header="Boost games automatically" Margin="0,16,0,4" RecommendKey="GameBoost">
                 <ctl:SettingsCard.Description>
                     <TextBlock Style="{StaticResource CardDescription}"
-                               Text="Systema notices a game within seconds of it opening and boosts on its own. Turn this off and Game Booster does nothing at all unless you press Boost right now."/>
+                               Text="Systema starts boosting the moment a game it knows launches, so the loading is boosted too, all on its own. Turn this off and Game Booster does nothing at all unless you press Boost right now."/>
                 </ctl:SettingsCard.Description>
                 <CheckBox IsChecked="{Binding GameBoosterEnabled, Mode=TwoWay}"
                           ToolTipService.ShowOnDisabled="True">
@@ -100,7 +100,7 @@
 
             <!-- ═══════════ WHAT BOOSTING DOES ═══════════ -->
             <TextBlock Text="What boosting does" Style="{StaticResource HeadingMedium}" Margin="2,28,0,3"/>
-            <TextBlock Text="Turn any of these off if you'd rather it left that alone. Changes save straight away. The game itself is always given top priority, that part isn't optional."
+            <TextBlock Text="Turn any of these off if you'd rather it left that alone. Changes save straight away. Only Raise game priority changes the game itself."
                        Style="{StaticResource CaptionText}" TextWrapping="Wrap" Margin="2,0,0,12" MaxWidth="760"
                        HorizontalAlignment="Left"/>
 
@@ -113,6 +113,31 @@
                 </ctl:SettingsCard.Description>
                 <CheckBox Style="{StaticResource ToggleSwitch}"
                           IsChecked="{Binding HighPerfPowerPlan, Mode=TwoWay}"/>
+            </ctl:SettingsCard>
+
+            <!-- MMCSS "Games" task (GameBoosterService.ApplyMultimediaProfile). It ran on every boost
+                 with no switch from 0.7.282, when its old card went; on by default, as it was. -->
+            <ctl:SettingsCard Header="Use the high-priority games profile">
+                <ctl:SettingsCard.Description>
+                    <TextBlock Style="{StaticResource CardDescription}"
+                               Text="Windows has a scheduling profile games can ask for. This sets it to high priority while you play, so those games get processor and disk time ahead of background work. Games that don't ask for it aren't affected. Switches back when the game closes."/>
+                </ctl:SettingsCard.Description>
+                <CheckBox Style="{StaticResource ToggleSwitch}"
+                          IsChecked="{Binding GpuProfileOnBoost, Mode=TwoWay}"/>
+            </ctl:SettingsCard>
+
+            <!-- On by default since 0.7.390, and always with its warning: the one option that changes the game itself (Services/GamePriorityService.cs). -->
+            <ctl:SettingsCard Header="Raise game priority">
+                <ctl:SettingsCard.Description>
+                    <StackPanel>
+                        <TextBlock Style="{StaticResource CardDescription}"
+                                   Text="Gives the game the highest priority Windows allows, short of realtime: processor, disk, graphics, memory and internet. Only the game itself, never its launcher or anti-cheat. Everything goes back when the game closes."/>
+                        <TextBlock Style="{StaticResource CardNoteWarn}"
+                                   Text="This may cause some games to misbehave or shut down in rare cases, mostly ones with anti-cheat. If a game acts up, turn this off."/>
+                    </StackPanel>
+                </ctl:SettingsCard.Description>
+                <CheckBox Style="{StaticResource ToggleSwitch}"
+                          IsChecked="{Binding RaiseGamePriority, Mode=TwoWay}"/>
             </ctl:SettingsCard>
 
             <ctl:SettingsCard Header="Keep the PC awake">
@@ -136,7 +161,7 @@
             <ctl:SettingsCard Header="Free up memory before the game loads">
                 <ctl:SettingsCard.Description>
                     <TextBlock Style="{StaticResource CardDescription}"
-                               Text="Trims memory that background apps are holding but not using, so the game has more to work with."/>
+                               Text="When a game starts and more than 80% of your memory is in use (the In use figure in Task Manager), this trims memory that background apps are holding but not using, so the game has more to work with. With more free than that, Windows already has room for the game, so nothing is trimmed. Voice chat and recording apps like Discord and OBS are left alone, so your voice and recordings stay smooth."/>
                 </ctl:SettingsCard.Description>
                 <CheckBox Style="{StaticResource ToggleSwitch}"
                           IsChecked="{Binding FreeMemoryOnBoost, Mode=TwoWay}"/>
@@ -165,7 +190,7 @@
             <ctl:SettingsCard Header="Silence notifications">
                 <ctl:SettingsCard.Description>
                     <TextBlock Style="{StaticResource CardDescription}"
-                               Text="Turns on Do Not Disturb so nothing pops up mid-game. You won't see messages until you quit."/>
+                               Text="Turns off Windows notifications while you play, using the Notifications switch in Settings (not Do Not Disturb), and turns them back on when you stop. Notifications that arrive meanwhile aren't kept for later."/>
                 </ctl:SettingsCard.Description>
                 <CheckBox Style="{StaticResource ToggleSwitch}"
                           IsChecked="{Binding SuppressNotifications, Mode=TwoWay}"/>
@@ -196,6 +221,17 @@
                 </ctl:SettingsCard.Description>
                 <CheckBox Style="{StaticResource ToggleSwitch}"
                           IsChecked="{Binding DisableNagleOnBoost, Mode=TwoWay}"/>
+            </ctl:SettingsCard>
+
+            <!-- PnPCapabilities on each adapter (GameBoosterService.ApplyNicPowerSaving). It ran on every
+                 boost with no switch from 0.7.152, when its old card went; on by default, as it was. -->
+            <ctl:SettingsCard Header="Turn off network adapter power saving">
+                <ctl:SettingsCard.Description>
+                    <TextBlock Style="{StaticResource CardDescription}"
+                               Text="Sets your network adapters so Windows won't turn them off to save power, and puts each one back when the game closes. Windows reads this setting when an adapter starts, so during a game it may not change anything."/>
+                </ctl:SettingsCard.Description>
+                <CheckBox Style="{StaticResource ToggleSwitch}"
+                          IsChecked="{Binding NicPowerSavingOnBoost, Mode=TwoWay}"/>
             </ctl:SettingsCard>
 
             <!-- ═══════════ ADVANCED ═══════════

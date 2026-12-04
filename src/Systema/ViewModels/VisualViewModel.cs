@@ -83,6 +83,22 @@ public partial class VisualViewModel : ObservableObject, IAutoRefreshable, IDisp
     /// Backed by SettingsService so it survives app restarts and hibernate-resume.
     /// </summary>
     private string _planBeforeOpt = string.Empty;
+    /// <summary>
+    /// Whether the plan in effect is the battery mode's: Systema switched to it on battery and hasn't
+    /// put your plan back yet. Backed by SettingsService.BatteryPlanInEffect. It's what the power
+    /// source rules (Core/PowerSourceRules.cs) compare the power source against.
+    /// </summary>
+    private volatile bool _batteryPlanInEffect;
+    /// <summary>A decision is waiting for a game boost that holds the plan (logged once per wait).</summary>
+    private volatile bool _waitingForBoost;
+    /// <summary>
+    /// Whether the battery plan was in effect when a game boost took the plan, recorded at the first
+    /// power change during that boost. The boost puts back the plan it found when it ends, so that's
+    /// what is in effect again then. Null when nothing changed during the boost. Under the gate.
+    /// </summary>
+    private bool? _inEffectWhenBoostTookPlan;
+    /// <summary>One power-source decision at a time: Windows can report several changes in a row.</summary>
+    private readonly SemaphoreSlim _powerSourceGate = new(1, 1);
 
     /// <summary>True when a high/ultimate performance plan is currently active.</summary>
     public bool IsHighPerformancePlanActive =>
@@ -161,159 +177,175 @@ public partial class VisualViewModel : ObservableObject, IAutoRefreshable, IDisp
         _performanceModeEnabled = _settings.PerformanceModeEnabled;
 
         // ── Restore persisted battery opt state ────────────────────────────────
-        _planBeforeOpt = _settings.PlanBeforeOptimization;
+        _planBeforeOpt       = _settings.PlanBeforeOptimization;
+        _batteryPlanInEffect = _settings.BatteryPlanInEffect == "1";
 
         string savedOpt = _settings.BatteryOptimizationMode;
         if (!string.IsNullOrEmpty(savedOpt))
         {
             _activeBatteryOpt    = savedOpt;
             _isBatteryPlanActive = true;
-
-            if (_isOnBattery)
-            {
-                // On battery at startup — re-apply the cap so a Windows Update or
-                // plan reset can't silently undo it between sessions.
-                string optSnapshot = savedOpt;
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        TweakResult result = await ApplyBatteryOptForModeAsync(optSnapshot);
-                        System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
-                            StatusMessage = result.Success ? "Battery optimization re-applied." : result.Message);
-                    }
-                    catch (Exception ex)
-                    {
-                        _log.Error("VisualViewModel", "Battery optimization re-apply failed", ex);
-                    }
-                });
-            }
         }
 
-        // ── Re-apply High Performance on AC startup ────────────────────────────
-        // Covers hibernate-resume, app-restart after battery drain, and fresh boots.
-        if (_performanceModeEnabled && !_isOnBattery)
-        {
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    TweakResult result = await _powerPlanService.SetHighPerformanceAsync();
-                    string plan = await RunOnLargeStackAsync(() => _powerPlanService.GetActivePlan());
-                    System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
-                    {
-                        _activePowerPlan = plan;
-                        OnPropertyChanged(nameof(ActivePowerPlan));
-                        StatusMessage = result.Success ? "Performance Mode active." : result.Message;
-                    });
-                }
-                catch (Exception ex) { _log.Error("VisualViewModel", "Startup HP restore failed", ex); }
-            });
-        }
+        // The plan for the power source Systema starts on: the battery mode through the same rules
+        // as every power change, then Performance Mode's High Performance when plugged in.
+        _ = Task.Run(() => ApplyStartupPlanAsync(savedOpt));
 
-        // Auto-restore / re-apply on power-state transitions.
+        // Power changes, waking from sleep, and the end of a game boost that held the plan.
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
+        BoostedGameRegistry.SessionEnded += OnBoostSessionEnded;
         // Re-raise IsAutoPilotActive whenever the mode is toggled from Dashboard.
         SettingsService.AutoPilotModeChanged += OnAutoPilotModeChanged;
     }
 
     private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
     {
-        if (e.Mode != PowerModes.StatusChange) return;
-        bool nowOnBattery = _powerPlanService.IsOnBattery();
+        // Windows reports a status change for every charge level tick and for a charging pause, not
+        // only for plugging in or unplugging; the rules see those for what they are, nothing to do.
+        // Resume covers a power source that changed while the PC slept.
+        if (e.Mode is not (PowerModes.StatusChange or PowerModes.Resume)) return;
+        string why = e.Mode == PowerModes.Resume ? "Woke from sleep" : "Power change";
+        _ = Task.Run(() => DecidePowerPlanAsync(why));
+    }
 
-        // PowerModeChanged fires on a system thread — marshal all UI-property writes to the UI thread.
-        System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
+    /// <summary>A game boost ended, after putting back the plan it found: whatever plugging in or
+    /// unplugging changed during it is decided now.</summary>
+    private void OnBoostSessionEnded() => _ = Task.Run(() => DecidePowerPlanAsync("Game boost ended", boostEnded: true));
+
+    /// <summary>
+    /// Startup. On battery, Windows may have reset the plan since the last session (an update, a plan
+    /// reset), so the battery mode's plan counts as not in effect and is applied again. Plugged in,
+    /// your own plan comes back if the battery plan was still in effect: you plugged in while Systema
+    /// wasn't running. Then Performance Mode's High Performance, plugged in (hibernate-resume,
+    /// app-restart after battery drain, fresh boots).
+    /// </summary>
+    private async Task ApplyStartupPlanAsync(string savedOpt)
+    {
+        try
         {
-            IsOnBattery = nowOnBattery;
-
-            // Use persisted setting — not just the in-memory flag — so optimization
-            // survives app restarts and is respected even when set by Auto-Pilot.
-            string activeOpt = !string.IsNullOrEmpty(_activeBatteryOpt)
-                ? _activeBatteryOpt
-                : _settings.BatteryOptimizationMode;
-            if (string.IsNullOrEmpty(activeOpt)) return;
-
-            // Sync in-memory flag if it was set externally (e.g. by Auto-Pilot via settings)
-            if (string.IsNullOrEmpty(_activeBatteryOpt))
+            bool onBattery = _powerPlanService.IsOnBattery();
+            if (_settings.BatteryPlanInEffect.Length == 0)   // the first start since this was recorded
             {
-                _activeBatteryOpt  = activeOpt;
-                IsBatteryPlanActive = true;
+                string active = await RunOnLargeStackAsync(() => _powerPlanService.GetActivePlan());
+                SetBatteryPlanInEffect(PowerSourceRules.LeftOnByAnOlderVersion(savedOpt, onBattery, active, _planBeforeOpt));
             }
 
-            if (!nowOnBattery)
-            {
-                // ── Plugged back in ────────────────────────────────────────────
+            var decision = await DecidePowerPlanAsync("Systema started",
+                                                      onBattery && savedOpt.Length > 0 ? false : (bool?)null);
 
-                // Not while a game boost is running. Game Booster may have switched to High
-                // Performance for the session; restoring the pre-optimization plan here undid it
-                // mid-game (seen live: the plan went back to Balanced eight seconds into a boost).
-                // Game Booster restores the plan itself when the session ends, at which point this
-                // handler is free to act again.
-                if (Systema.Core.BoostedGameRegistry.SessionActive)
-                {
-                    _log.Info("VisualViewModel",
-                              "AC power — power plan left alone, a game boost session is running");
-                    return;
-                }
-
-                if (PerformanceModeEnabled)
-                {
-                    // User has Performance Mode toggled on — always restore HP,
-                    // regardless of battery-opt state. This is the fix for the
-                    // "laptop dies on battery, doesn't come back to perf mode" bug.
-                    _log.Info("VisualViewModel", "AC power — restoring High Performance (PerformanceMode on)");
-                    StatusMessage = "Plugged in — restoring High Performance…";
-                    Task.Run(async () =>
-                    {
-                        TweakResult result = await _powerPlanService.SetHighPerformanceAsync();
-                        string plan = await RunOnLargeStackAsync(() => _powerPlanService.GetActivePlan());
-                        System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
-                        {
-                            ActivePowerPlan = plan;
-                            StatusMessage   = result.Message;
-                        });
-                    });
-                }
-                else if (!string.IsNullOrEmpty(activeOpt))
-                {
-                    // Battery opt is active, no performance mode — restore the plan
-                    // that was running before the user enabled battery optimization.
-                    string restorePlan = !string.IsNullOrEmpty(_planBeforeOpt) ? _planBeforeOpt : "Balanced";
-                    _log.Info("VisualViewModel", $"AC power — restoring pre-opt plan: {restorePlan}");
-                    StatusMessage = $"Plugged in — restoring {restorePlan} plan…";
-                    string planSnapshot = restorePlan;
-                    Task.Run(async () =>
-                    {
-                        TweakResult result = await _powerPlanService.RestorePlanAsync(planSnapshot);
-                        string plan = await RunOnLargeStackAsync(() => _powerPlanService.GetActivePlan());
-                        System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
-                        {
-                            ActivePowerPlan = plan;
-                            StatusMessage   = result.Message;
-                        });
-                    });
-                }
-            }
-            else
+            if (PerformanceModeEnabled && !onBattery && decision.Action != PowerSourceAction.HighPerformance)
             {
-                // ── Unplugged — apply the chosen battery mode (cap, or High Performance for "performance") ──
-                _log.Info("VisualViewModel", "Battery power detected — applying battery mode");
-                StatusMessage = "On battery — applying your battery mode…";
-                string optSnapshot = activeOpt;
-                Task.Run(async () =>
+                TweakResult result = await _powerPlanService.SetHighPerformanceAsync();
+                if (result.Success) SetBatteryPlanInEffect(false);
+                string plan = await RunOnLargeStackAsync(() => _powerPlanService.GetActivePlan());
+                Ui(() =>
                 {
-                    TweakResult result = await ApplyBatteryOptForModeAsync(optSnapshot);
-                    string plan = await RunOnLargeStackAsync(() => _powerPlanService.GetActivePlan());
-                    System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
-                    {
-                        ActivePowerPlan = plan;
-                        StatusMessage   = result.Message;
-                    });
+                    ActivePowerPlan = plan;
+                    StatusMessage   = result.Success ? "Performance Mode active." : result.Message;
                 });
             }
-        });
+        }
+        catch (Exception ex) { _log.Error("VisualViewModel", "Startup power plan failed", ex); }
     }
+
+    /// <summary>
+    /// Asks <see cref="PowerSourceRules"/> which plan the battery mode wants now, and does it. Called
+    /// for every power change Windows reports, on waking, at startup, when a game boost ends and when
+    /// a battery mode is picked or turned off. One at a time.
+    /// </summary>
+    /// <param name="batteryPlanInEffect">Overrides the recorded state (startup on battery).</param>
+    /// <param name="boostEnded">A game boost just ended and put back the plan it found.</param>
+    private async Task<PowerSourceDecision> DecidePowerPlanAsync(string why, bool? batteryPlanInEffect = null,
+                                                                 bool boostEnded = false)
+    {
+        await _powerSourceGate.WaitAsync();
+        try
+        {
+            if (boostEnded)
+            {
+                // The plan in effect is again the one the boost found, whatever happened since.
+                if (_inEffectWhenBoostTookPlan is { } found) SetBatteryPlanInEffect(found);
+                _inEffectWhenBoostTookPlan = null;
+            }
+            else if (BoostedGameRegistry.HoldsPowerPlan && _inEffectWhenBoostTookPlan == null)
+            {
+                _inEffectWhenBoostTookPlan = _batteryPlanInEffect;   // nothing has changed it yet this boost
+            }
+
+            bool onBattery = _powerPlanService.IsOnBattery();
+            Ui(() => IsOnBattery = onBattery);
+
+            string mode = !string.IsNullOrEmpty(_activeBatteryOpt) ? _activeBatteryOpt : _settings.BatteryOptimizationMode;
+            if (string.IsNullOrEmpty(_activeBatteryOpt) && mode.Length > 0)
+            {
+                // Set in settings but not here yet: keep the two in step.
+                _activeBatteryOpt = mode;
+                Ui(() => { IsBatteryPlanActive = true; OnPropertyChanged(nameof(ActiveBatteryMode)); });
+            }
+
+            var decision = PowerSourceRules.Decide(new PowerSourceFacts(
+                BatteryMode:         mode,
+                OnBattery:           onBattery,
+                BatteryPlanInEffect: batteryPlanInEffect ?? _batteryPlanInEffect,
+                PerformanceMode:     PerformanceModeEnabled,
+                BoostHoldsThePlan:   BoostedGameRegistry.HoldsPowerPlan));
+
+            switch (decision.Action)
+            {
+                case PowerSourceAction.Nothing:
+                    _waitingForBoost = false;
+                    return decision;
+                case PowerSourceAction.WaitForBoost:
+                    if (!_waitingForBoost)
+                        _log.Info("VisualViewModel", $"{why} ({Source(onBattery)}): {decision.Rule}; the plan follows when the boost ends");
+                    _waitingForBoost = true;
+                    return decision;
+            }
+            _waitingForBoost = false;
+
+            _log.Info("VisualViewModel", $"{why} ({Source(onBattery)}): {decision.Rule}");
+            TweakResult result = decision.Action switch
+            {
+                PowerSourceAction.BatteryPlan     => await ApplyBatteryOptForModeAsync(mode),
+                PowerSourceAction.HighPerformance => await _powerPlanService.SetHighPerformanceAsync(),
+                _                                 => await _powerPlanService.RestorePlanAsync(PlanToPutBack()),
+            };
+            if (result.Success)
+            {
+                SetBatteryPlanInEffect(decision.Action == PowerSourceAction.BatteryPlan);
+                if (mode.Length == 0) ForgetPlanBefore();   // the mode is off and its plan is undone
+            }
+            string plan = await RunOnLargeStackAsync(() => _powerPlanService.GetActivePlan());
+            Ui(() => { ActivePowerPlan = plan; StatusMessage = result.Message; });
+            return decision;
+        }
+        catch (Exception ex)
+        {
+            _log.Error("VisualViewModel", $"Power plan for the power source failed ({why})", ex);
+            return new PowerSourceDecision(PowerSourceAction.Nothing, "");
+        }
+        finally { _powerSourceGate.Release(); }
+    }
+
+    private static string Source(bool onBattery) => onBattery ? "on battery" : "plugged in";
+
+    /// <summary>The plan battery modes put back: the one recorded when the mode was picked.</summary>
+    private string PlanToPutBack() => !string.IsNullOrEmpty(_planBeforeOpt) ? _planBeforeOpt : "Balanced";
+
+    private void SetBatteryPlanInEffect(bool inEffect)
+    {
+        _batteryPlanInEffect = inEffect;
+        string value = inEffect ? "1" : "0";
+        if (_settings.BatteryPlanInEffect != value) _settings.BatteryPlanInEffect = value;
+    }
+
+    private void ForgetPlanBefore()
+    {
+        _planBeforeOpt = string.Empty;
+        if (_settings.PlanBeforeOptimization.Length > 0) _settings.PlanBeforeOptimization = string.Empty;
+    }
+
+    private static void Ui(Action action) => System.Windows.Application.Current?.Dispatcher.BeginInvoke(action);
 
     private void OnAutoPilotModeChanged(object? sender, EventArgs e) =>
         System.Windows.Application.Current?.Dispatcher.BeginInvoke(
@@ -325,6 +357,7 @@ public partial class VisualViewModel : ObservableObject, IAutoRefreshable, IDisp
     public void Dispose()
     {
         SystemEvents.PowerModeChanged          -= OnPowerModeChanged;
+        BoostedGameRegistry.SessionEnded       -= OnBoostSessionEnded;
         SettingsService.AutoPilotModeChanged   -= OnAutoPilotModeChanged;
     }
 
@@ -728,6 +761,19 @@ public partial class VisualViewModel : ObservableObject, IAutoRefreshable, IDisp
     /// Persists the choice and immediately applies or reverts the power plan
     /// (provided the system is on AC — on battery we leave the battery plan alone).
     /// </summary>
+    /// <summary>
+    /// The tray's power plan menu: exactly the same as flipping Performance mode here, so the two
+    /// always agree. It used to switch the plan behind this switch's back, so the page, battery
+    /// modes and the next plug-in disagreed with what you'd picked (audit #28). Picking what the
+    /// switch already says puts the plan back to match it, in case something else changed it.
+    /// UI thread.
+    /// </summary>
+    internal void UsePerformanceMode(bool on)
+    {
+        if (PerformanceModeEnabled != on) PerformanceModeEnabled = on;   // the normal path below
+        else OnPerformanceModeEnabledChanged(on);
+    }
+
     partial void OnPerformanceModeEnabledChanged(bool value)
     {
         if (_loading) return;
@@ -747,6 +793,7 @@ public partial class VisualViewModel : ObservableObject, IAutoRefreshable, IDisp
                     try
                     {
                         TweakResult result = await _powerPlanService.SetHighPerformanceAsync();
+                        if (result.Success) SetBatteryPlanInEffect(false);   // plugged in: your plan now
                         string plan = await RunOnLargeStackAsync(() => _powerPlanService.GetActivePlan());
                         System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
                         {
@@ -796,6 +843,7 @@ public partial class VisualViewModel : ObservableObject, IAutoRefreshable, IDisp
                     try
                     {
                         TweakResult result = await _powerPlanService.SetBalancedAsync();
+                        if (result.Success) SetBatteryPlanInEffect(false);   // plugged in: your plan now
                         string plan = await RunOnLargeStackAsync(() => _powerPlanService.GetActivePlan());
                         System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
                         {
@@ -857,12 +905,32 @@ public partial class VisualViewModel : ObservableObject, IAutoRefreshable, IDisp
             {
                 var maxResult = await _powerPlanService.SetMaxBatteryLifeAsync();
                 // Same as the button path: Max Life implies deepest parking on its own.
-                await RunOnLargeStackAsync(() => Systema.Services.CoreParkingService.SetMinCoresEverywhere(0));
+                await RunOnLargeStackAsync(() => Systema.Services.CoreParkingService.SetMinCoresOnActivePlan(0));
                 return maxResult;
             }
             default:
                 return await _powerPlanService.SetBalancedOnBatteryAsync();
         }
+    }
+
+    /// <summary>Records the plan to put back on plug-in when a battery mode is picked: see
+    /// <see cref="PowerSourceRules.PlanToRecord"/>.</summary>
+    private async Task RecordPlanBeforeAsync()
+    {
+        string active = await RunOnLargeStackAsync(() => _powerPlanService.GetActivePlan());
+        _planBeforeOpt = PowerSourceRules.PlanToRecord(IsOnBattery, _batteryPlanInEffect, active, _planBeforeOpt);
+        _settings.PlanBeforeOptimization = _planBeforeOpt;
+    }
+
+    /// <summary>
+    /// After Balanced no turbo or Max life is picked. On battery its plan is in effect now. Plugged in
+    /// the plan is left as it is, unless a battery plan was still on from before (Power Saver left on
+    /// while plugged in): then the rules put your own plan back.
+    /// </summary>
+    private async Task AfterBatteryModePickedAsync()
+    {
+        if (IsOnBattery) SetBatteryPlanInEffect(true);
+        else if (_batteryPlanInEffect) await DecidePowerPlanAsync("Battery mode picked");
     }
 
     // ── Internal power plan helpers ────────────────────────────────────────────
@@ -879,8 +947,7 @@ public partial class VisualViewModel : ObservableObject, IAutoRefreshable, IDisp
             : "Battery Mode set. High Performance activates when you unplug.";
         try
         {
-            _planBeforeOpt = await RunOnLargeStackAsync(() => _powerPlanService.GetActivePlan());
-            _settings.PlanBeforeOptimization = _planBeforeOpt;
+            await RecordPlanBeforeAsync();
 
             var result = await ApplyBatteryOptForModeAsync("performance");
             ActivePowerPlan = await RunOnLargeStackAsync(() => _powerPlanService.GetActivePlan());
@@ -889,6 +956,9 @@ public partial class VisualViewModel : ObservableObject, IAutoRefreshable, IDisp
                 IsBatteryPlanActive               = true;
                 _activeBatteryOpt                 = "performance";
                 _settings.BatteryOptimizationMode = "performance";
+                // High Performance either way: on battery it's this mode's plan, plugged in it's
+                // Performance Mode's, which is your plugged-in plan.
+                SetBatteryPlanInEffect(IsOnBattery);
             }
             StatusMessage = result.Message;
         }
@@ -909,10 +979,9 @@ public partial class VisualViewModel : ObservableObject, IAutoRefreshable, IDisp
             : "Battery Mode set — Balanced plan activates when you unplug.";
         try
         {
-            // Snapshot the current plan before overwriting it, then persist so a
-            // reboot or hibernate-resume still knows what to restore on plug-in.
-            _planBeforeOpt = await RunOnLargeStackAsync(() => _powerPlanService.GetActivePlan());
-            _settings.PlanBeforeOptimization = _planBeforeOpt;
+            // Record the plan to restore on plug-in, persisted so a reboot or hibernate-resume
+            // still knows it.
+            await RecordPlanBeforeAsync();
 
             var result = await _powerPlanService.SetBalancedOnBatteryAsync();
             ActivePowerPlan = await RunOnLargeStackAsync(() => _powerPlanService.GetActivePlan());
@@ -923,6 +992,7 @@ public partial class VisualViewModel : ObservableObject, IAutoRefreshable, IDisp
                 _settings.BatteryOptimizationMode = "balanced";
             }
             StatusMessage = result.Message;
+            if (result.Success) await AfterBatteryModePickedAsync();
         }
         catch (Exception ex)
         {
@@ -941,15 +1011,14 @@ public partial class VisualViewModel : ObservableObject, IAutoRefreshable, IDisp
             : "Battery Mode set — Max Life activates when you unplug.";
         try
         {
-            _planBeforeOpt = await RunOnLargeStackAsync(() => _powerPlanService.GetActivePlan());
-            _settings.PlanBeforeOptimization = _planBeforeOpt;
+            await RecordPlanBeforeAsync();
 
             var result = await _powerPlanService.SetMaxBatteryLifeAsync();
 
             // Max Life parks as hard as the machine allows, whether or not Core Efficiency is on.
             // Runs AFTER the plan switch: SetMaxBatteryLifeAsync changes the active scheme, so
             // writing min cores first would land on the plan being switched away from.
-            await RunOnLargeStackAsync(() => Systema.Services.CoreParkingService.SetMinCoresEverywhere(0));
+            await RunOnLargeStackAsync(() => Systema.Services.CoreParkingService.SetMinCoresOnActivePlan(0));
             ActivePowerPlan = await RunOnLargeStackAsync(() => _powerPlanService.GetActivePlan());
             if (result.Success)
             {
@@ -958,6 +1027,7 @@ public partial class VisualViewModel : ObservableObject, IAutoRefreshable, IDisp
                 _settings.BatteryOptimizationMode = "max";
             }
             StatusMessage = result.Message;
+            if (result.Success) await AfterBatteryModePickedAsync();
         }
         catch (Exception ex)
         {
@@ -973,19 +1043,17 @@ public partial class VisualViewModel : ObservableObject, IAutoRefreshable, IDisp
         StatusMessage = "Removing battery mode…";
         try
         {
-            // Only remove the CPU cap — do NOT force any power plan change here.
-            // The active plan is independently controlled by the Performance Mode toggle.
+            // The CPU cap comes off first; the plan follows below.
             await _powerPlanService.RemoveBatteryCpuCapAsync();
 
             IsBatteryPlanActive               = false;
             _activeBatteryOpt                 = string.Empty;
-            _planBeforeOpt                    = string.Empty;
             _settings.BatteryOptimizationMode = string.Empty;
-            _settings.PlanBeforeOptimization  = string.Empty;
 
-            // Set the right plan based on Performance Mode (don't clobber the user's choice).
             if (!_powerPlanService.IsOnBattery())
             {
+                // Plugged in, Off always gives the plugged-in plan: High Performance with Performance
+                // Mode, else Balanced. People use Off to get Balanced back.
                 if (PerformanceModeEnabled)
                 {
                     await _powerPlanService.SetHighPerformanceAsync();
@@ -996,12 +1064,20 @@ public partial class VisualViewModel : ObservableObject, IAutoRefreshable, IDisp
                     await _powerPlanService.SetBalancedAsync();
                     StatusMessage = "Battery mode off — Balanced plan restored.";
                 }
+                SetBatteryPlanInEffect(false);
+                ForgetPlanBefore();
                 ActivePowerPlan = await RunOnLargeStackAsync(() => _powerPlanService.GetActivePlan());
             }
             else
             {
+                // On battery, its plan (Power Saver for Max life) used to stay on with nothing left to
+                // ever put yours back, plugged in or not. The rules put yours back now.
+                var decision = await DecidePowerPlanAsync("Battery mode turned off");
+                if (decision.Action == PowerSourceAction.Nothing) ForgetPlanBefore();
                 ActivePowerPlan = await RunOnLargeStackAsync(() => _powerPlanService.GetActivePlan());
-                StatusMessage   = "Battery mode off.";
+                StatusMessage   = decision.Action == PowerSourceAction.PlanBefore
+                    ? $"Battery mode off. Your {ActivePowerPlan} plan is back."
+                    : "Battery mode off.";
             }
         }
         catch (Exception ex)

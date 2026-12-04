@@ -90,6 +90,10 @@ public class TaskSleepSettings
     /// gentler trim approach achieves the same outcome with no risk of crashing
     /// apps that don't tolerate a hard cap. The name is kept for back-compat with
     /// saved settings; its scope was widened from deep-sleep-only to all naps.
+    ///
+    /// Since 0.7.399 it trims only while memory is running low: more than 70% in use, and until
+    /// it's back under 65% (Core/MemoryTrimRules.cs). With plenty free, a napped app keeps its
+    /// memory and comes back faster.
     /// </summary>
     public bool CompressDeepSleep { get; set; } = true;
 
@@ -151,16 +155,28 @@ public class TaskSleepSettings
     public int MinimizeDeepSleepWakeIntervalMs { get; set; } = 300_000;
 
     /// <summary>
-    /// When true, a minimized / tray app whose WHOLE process tree is using more than
-    /// <see cref="BusyMinimizedCpuThresholdPercent"/> CPU is kept fully awake — it's likely still
-    /// doing work the user backgrounded (an export, a build, a render). ON by default. The entire
-    /// app tree is held awake across every nap path until it settles below the threshold.
+    /// When true, a minimized / hidden / tray app whose WHOLE process tree is using the internet
+    /// (while <see cref="InternetUsageWakesApps"/> is on) or 80% of a CPU core (Core/BusyAppRules.cs)
+    /// is kept fully awake, and woken if it's asleep: it's likely still doing work the user
+    /// backgrounded (a download, a sync, an export). ON by default. The entire app tree is held
+    /// awake across every nap path until it settles.
     /// </summary>
+    /// <remarks>The old BusyMinimizedCpuThresholdPercent (20% of the whole CPU) is gone: on a
+    /// 16-thread CPU that was three full cores, so most real work never counted.</remarks>
     public bool SkipBusyMinimizedApps { get; set; } = true;
 
-    /// <summary>CPU % above which a minimized app is treated as "busy" and skipped when
-    /// <see cref="SkipBusyMinimizedApps"/> is on. Default: 20.</summary>
-    public int BusyMinimizedCpuThresholdPercent { get; set; } = 20;
+    /// <summary>
+    /// "Internet usage wakes apps": while on, a busy-app tree moving at least
+    /// <see cref="InternetUsageWakeKBps"/> (in plus out) counts as busy (Core/BusyAppRules.cs).
+    /// ON by default. Off = busy apps are judged by CPU alone, and the internet isn't measured.
+    /// </summary>
+    public bool InternetUsageWakesApps { get; set; } = true;
+
+    /// <summary>
+    /// How much internet use counts, in KB/s: one of BusyAppRules.WakeAtPresetsKBps
+    /// (32, 64, 128, 512). Default 512.
+    /// </summary>
+    public int InternetUsageWakeKBps { get; set; } = Systema.Core.BusyAppRules.DefaultWakeAtKBps;
 
     // ── Tray Nap ──────────────────────────────────────────────────────────────
     /// <summary>

@@ -18,9 +18,11 @@
     <Color x:Key="BgSidebarColor">#202020</Color>   <!-- nav pane sits on the window base -->
     <Color x:Key="BgCardColor">#2B2B2B</Color>      <!-- settings cards                   -->
     <Color x:Key="AccentBlueColor">#60CDFF</Color>  <!-- replaced by the user's accent    -->
-    <Color x:Key="AccentGreenColor">#22C55E</Color> <!-- success                          -->
-    <Color x:Key="AccentYellowColor">#F59E0B</Color><!-- warning                          -->
-    <Color x:Key="AccentRedColor">#EF4444</Color>   <!-- error                            -->
+    <!-- Status colours are Windows 11's own (WinUI SystemFillColorSuccess / Caution / Critical,
+         dark theme), as the light palette's already are. They used to be the app's own shades. -->
+    <Color x:Key="AccentGreenColor">#6CCB5F</Color> <!-- success                          -->
+    <Color x:Key="AccentYellowColor">#FCE100</Color><!-- warning (caution)                -->
+    <Color x:Key="AccentRedColor">#FF99A4</Color>   <!-- error (critical)                 -->
     <Color x:Key="TextPrimaryColor">#FFFFFF</Color>
     <Color x:Key="TextSecondaryColor">#C8C8C8</Color>
     <Color x:Key="TextTertiaryColor">#9A9A9A</Color>
@@ -93,27 +95,33 @@
     <SolidColorBrush x:Key="AccentAlpha30Brush"     Color="#4D60CDFF"/>
     <SolidColorBrush x:Key="AccentAlpha40Brush"     Color="#6660CDFF"/>
 
-    <!-- Status tints (success / caution / critical backgrounds and strokes). -->
-    <SolidColorBrush x:Key="SuccessAlpha05Brush"    Color="#0C22C55E"/>
-    <SolidColorBrush x:Key="SuccessAlpha10Brush"    Color="#1A22C55E"/>
-    <SolidColorBrush x:Key="SuccessAlpha13Brush"    Color="#2222C55E"/>
-    <SolidColorBrush x:Key="SuccessAlpha20Brush"    Color="#3322C55E"/>
-    <SolidColorBrush x:Key="CautionAlpha08Brush"    Color="#14F59E0B"/>
-    <SolidColorBrush x:Key="CautionAlpha10Brush"    Color="#1AF59E0B"/>
-    <SolidColorBrush x:Key="CautionAlpha13Brush"    Color="#22F59E0B"/>
-    <SolidColorBrush x:Key="CautionAlpha23Brush"    Color="#3AF59E0B"/>
-    <SolidColorBrush x:Key="CriticalAlpha10Brush"   Color="#1AEF4444"/>
-    <SolidColorBrush x:Key="CriticalAlpha13Brush"   Color="#22EF4444"/>
+    <!-- Status tints (success / caution / critical backgrounds and strokes), from the colours above. -->
+    <SolidColorBrush x:Key="SuccessAlpha05Brush"    Color="#0C6CCB5F"/>
+    <SolidColorBrush x:Key="SuccessAlpha10Brush"    Color="#1A6CCB5F"/>
+    <SolidColorBrush x:Key="SuccessAlpha13Brush"    Color="#226CCB5F"/>
+    <SolidColorBrush x:Key="SuccessAlpha20Brush"    Color="#336CCB5F"/>
+    <SolidColorBrush x:Key="CautionAlpha08Brush"    Color="#14FCE100"/>
+    <SolidColorBrush x:Key="CautionAlpha10Brush"    Color="#1AFCE100"/>
+    <SolidColorBrush x:Key="CautionAlpha13Brush"    Color="#22FCE100"/>
+    <SolidColorBrush x:Key="CautionAlpha23Brush"    Color="#3AFCE100"/>
+    <SolidColorBrush x:Key="CriticalAlpha10Brush"   Color="#1AFF99A4"/>
+    <SolidColorBrush x:Key="CriticalAlpha13Brush"   Color="#22FF99A4"/>
+    <!-- Windows' own warning and error bar backgrounds (WinUI InfoBar: SystemFillColorCaution /
+         CriticalBackground). A low-alpha wash of the yellow above reads olive, so bars use these. -->
+    <SolidColorBrush x:Key="CautionBackgroundBrush"  Color="#433519"/>
+    <SolidColorBrush x:Key="CriticalBackgroundBrush" Color="#442726"/>
 
-    <!-- Small status badges and pills (Systema Engine's process table and log, status pills). -->
-    <SolidColorBrush x:Key="BadgeNappingBrush"      Color="#332B1A"/>   <!-- amber -->
+    <!-- Small status badges and pills (Systema Engine's process table and log, status pills).
+         The amber, green and red ones are Windows 11's own status backgrounds (WinUI
+         SystemFillColorCaution / Success / CriticalBackground, dark), as on the light palette. -->
+    <SolidColorBrush x:Key="BadgeNappingBrush"      Color="#433519"/>   <!-- amber -->
     <SolidColorBrush x:Key="BadgeActiveBrush"       Color="#1F2A35"/>   <!-- blue  -->
     <SolidColorBrush x:Key="BadgePendingBrush"      Color="#1F1F2A"/>   <!-- violet grey -->
     <SolidColorBrush x:Key="BadgeNeutralBrush"      Color="#1F1F22"/>
-    <SolidColorBrush x:Key="BadgeGoodBrush"         Color="#1A2620"/>   <!-- green -->
-    <SolidColorBrush x:Key="BadgeBadBrush"          Color="#2A1A1C"/>   <!-- red   -->
-    <SolidColorBrush x:Key="PillGoodBrush"          Color="#16231B"/>
-    <SolidColorBrush x:Key="PillBadBrush"           Color="#251A1C"/>
+    <SolidColorBrush x:Key="BadgeGoodBrush"         Color="#393D1B"/>   <!-- green -->
+    <SolidColorBrush x:Key="BadgeBadBrush"          Color="#442726"/>   <!-- red   -->
+    <SolidColorBrush x:Key="PillGoodBrush"          Color="#393D1B"/>
+    <SolidColorBrush x:Key="PillBadBrush"           Color="#442726"/>
     <SolidColorBrush x:Key="TextInfoBrush"          Color="#7395B5"/>   <!-- muted blue labels -->
     <!-- Game Booster's "what boosting does" banner. -->
     <SolidColorBrush x:Key="InfoBannerBrush"        Color="#16232A"/>

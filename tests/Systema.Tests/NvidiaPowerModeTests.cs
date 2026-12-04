@@ -36,6 +36,14 @@ public class NvidiaPowerModeTests
         return File.ReadAllText(path);
     }
 
+    // From a member's signature to its closing brace at member indentation.
+    private static string Body(string src, string signature)
+    {
+        int start = src.IndexOf(signature, System.StringComparison.Ordinal);
+        Assert.True(start > 0, $"'{signature}' not found");
+        return src[start..src.IndexOf("\n    }", start, System.StringComparison.Ordinal)];
+    }
+
     private static string Nvapi()     => Read("src", "Systema", "Services", "NvapiService.cs");
     private static string GpuService()=> Read("src", "Systema", "Services", "NvidiaGpuService.cs");
     private static string ViewModel() => Read("src", "Systema", "ViewModels", "NvidiaGpuViewModel.cs");
@@ -93,7 +101,7 @@ public class NvidiaPowerModeTests
         // Observed on a GTX 1060 (Pascal, arch 0x130): the filter correctly excluded mode 2, then
         // the "current mode must stay selectable" branch put it straight back — because the
         // not-present fallback WAS 2. A default is not evidence of what the card is set to.
-        Assert.Contains("public uint GetPowerMode(out bool present)", nv);
+        Assert.Contains("public uint GetPowerMode(out bool present, bool quiet = false)", nv);
         Assert.Contains("present = true;", nv);
         Assert.Contains("if (settingPresent && shown.All(m => m.Value != live))", vm);
     }
@@ -146,7 +154,7 @@ public class NvidiaPowerModeTests
 
         // The driver holds one global value, so this swap IS the feature.
         Assert.Contains("SystemEvents.PowerModeChanged", vm);
-        Assert.Contains("private void ApplyModeForCurrentPowerSource()", vm);
+        Assert.Contains("EnforceSavedPowerMode(fromPoll: false)", vm);
         Assert.Contains("_power.IsOnBattery()", vm);
 
         // And it must be unhooked, or the static event keeps the view-model alive for the life of
@@ -171,9 +179,82 @@ public class NvidiaPowerModeTests
     {
         var vm = ViewModel();
         Assert.Contains("uint live = _nvapi.GetPowerMode(out bool settingPresent);", vm);
-        // Whichever source we are on must mirror the driver exactly, not a saved guess.
-        Assert.Contains("PowerModeBattery = live;", vm);
-        Assert.Contains("PowerModeAc      = live;", vm);
+        // A choice never made shows what the driver is really on, not a value Systema invented.
+        Assert.Contains("PowerModeAc      = savedAc      ?? live;", vm);
+        Assert.Contains("PowerModeBattery = savedBattery ?? live;", vm);
+    }
+
+    [Fact]
+    public void ASavedChoiceIsNeverReplacedByTheDriversValue()
+    {
+        var vm = ViewModel();
+
+        // The bug this pins (0.7.368 and earlier): on a laptop, every launch and Re-detect copied
+        // the driver's value over the choice for the power source it was on, and the plug watcher
+        // then applied that copy. Systema swaps the driver's one value on every plug and unplug,
+        // so after shutting down on battery and starting plugged in, "When plugged in" took the
+        // battery mode and both dropdowns read the same. Driver-update resets, other apps, and
+        // failed reads (which report Optimal power) overwrote the choice the same way.
+        Assert.DoesNotContain("PowerModeBattery = live;", vm);
+        Assert.DoesNotContain("PowerModeAc      = live;", vm);
+    }
+
+    [Fact]
+    public void BothChoicesAreSavedTogether()
+    {
+        var vm = ViewModel();
+
+        // Saving only the dropdown that changed left the other with nothing to put back, so the
+        // mode applied on one power source stayed on the other.
+        string save = Body(vm, "private void SavePowerModes()");
+        Assert.Contains("_settings.NvidiaPowerModeAc = PowerModeAc.ToString();", save);
+        Assert.Contains("_settings.NvidiaPowerModeBattery = PowerModeBattery.ToString();", save);
+
+        Assert.Contains("SavePowerModes();", Body(vm, "partial void OnPowerModeAcChanged(uint value)"));
+        Assert.Contains("SavePowerModes();", Body(vm, "partial void OnPowerModeBatteryChanged(uint value)"));
+    }
+
+    [Fact]
+    public void OlderHalfSavedChoicesAreOnlyFilledInFromTheirOwnSource()
+    {
+        var vm = ViewModel();
+
+        // Before 0.7.369 only the changed dropdown was saved. The missing one is filled in from the
+        // driver only while the laptop is on that power source and the read was real. On the other
+        // source the driver just holds the saved mode Systema applied, so copying it would put both
+        // dropdowns on one mode, which is the bug itself.
+        Assert.Contains("bool onUnsavedSource = onBattery ? savedBattery is null : savedAc is null;", vm);
+        Assert.Contains("if (settingPresent && (savedAc is null) != (savedBattery is null) && onUnsavedSource)", vm);
+    }
+
+    [Fact]
+    public void TheSavedModeIsPutBackAtLaunchOnPlugEventsAndEveryMinute()
+    {
+        var vm = ViewModel();
+
+        // Plug events alone missed driver updates, other apps writing the mode, and the mode left
+        // behind by the last session, so the saved choice is also checked soon after launch and
+        // then every minute.
+        Assert.Contains("TimeSpan.FromSeconds(15), TimeSpan.FromMinutes(1)", vm);
+        Assert.Contains("_powerModeWatch?.Dispose();", vm);
+
+        string enforce = Body(vm, "private void EnforceSavedPowerMode(bool fromPoll)");
+
+        // It puts back the SAVED choice, never the dropdown's in-memory value...
+        Assert.Contains("_settings.NvidiaPowerModeBattery : _settings.NvidiaPowerModeAc", enforce);
+        Assert.DoesNotContain("PowerModeBattery : PowerModeAc", enforce);
+        // ...leaves a power source the user never chose alone...
+        Assert.Contains("if (want is null) return;", enforce);
+        // ...does not take a failed read (which reports Optimal power) as proof it's already right...
+        Assert.Contains("if (present && live == want) return;", enforce);
+        // ...and cannot flood the log every minute, whether the driver is fine or broken.
+        Assert.Contains("quiet: true", enforce);
+        Assert.Contains("_enforceSkips = r.Success ? 0 : 4;", enforce);
+
+        // A user's change and a check can't interleave and put the old mode back.
+        Assert.Contains("lock (_powerModeLock)", enforce);
+        Assert.Contains("lock (_powerModeLock)", Body(vm, "partial void OnPowerModeAcChanged(uint value)"));
+        Assert.Contains("lock (_powerModeLock)", Body(vm, "partial void OnPowerModeBatteryChanged(uint value)"));
     }
 
     [Fact]
@@ -229,12 +310,12 @@ public class NvidiaPowerModeTests
 
         // Desktop: one mode, driver is the only truth, nothing re-applies it afterwards.
         Assert.Contains("if (!IsLaptop)", vm);
+        Assert.Contains("PowerModeAc = live;", vm);
 
-        // Laptop: show the LIVE value for the source we are on and the SAVED choice for the one
-        // we cannot observe. Reading `live` into both overwrote the other source's choice on
-        // every load, Re-detect included.
+        // Laptop: both dropdowns come from the saved choices. Reading `live` into both overwrote
+        // the other source's choice on every load, Re-detect included.
         Assert.DoesNotContain("if (onBattery) PowerModeBattery = live; else PowerModeAc = live;", vm);
-        Assert.Contains("ParseSavedMode(_settings.NvidiaPowerModeBattery, live)", vm);
-        Assert.Contains("ParseSavedMode(_settings.NvidiaPowerModeAc, live)", vm);
+        Assert.Contains("SavedMode(_settings.NvidiaPowerModeAc)", vm);
+        Assert.Contains("SavedMode(_settings.NvidiaPowerModeBattery)", vm);
     }
 }

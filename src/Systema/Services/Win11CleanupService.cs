@@ -17,8 +17,10 @@
 //
 // Both are re-asserted on app launch (see App.xaml.cs) when their matching
 // setting is on — that is the "reinforcement" so a Windows feature update can't
-// quietly bring the nags back. Restore() puts every value back to the Windows
-// default so an uninstall (or toggling off) leaves a clean system.
+// quietly bring the nags back. Turning the nags cleanup off (or uninstalling) puts
+// each value back to what it was before Systema: the original is recorded the first
+// time a value is written (SystemStabilityService.RecordOriginalIn, PolicyDefaults).
+// Web search's restore still writes Windows' defaults.
 //
 // RELATED FILES
 //   ToolsViewModel.cs            — the two System Tweaks toggles
@@ -67,6 +69,32 @@ public class Win11CleanupService
         "SubscribedContent-353698Enabled",    // timeline suggestions
     };
 
+    // Every value "Disable suggestions & nags" sets, as a recorded value. The first time it writes one it
+    // keeps what was there (or that nothing was) in PolicyDefaults, and turning it off puts exactly
+    // that back. It used to write 1 into all of them, which switched on silent installs of sponsored
+    // Store apps (SilentInstalledAppsEnabled) and the rest even where the PC or the user had them off.
+    // A value changed since is left alone. With no record (an older version set it), Windows' own
+    // default (1) goes back, as before.
+    private static readonly SystemStabilityService.TweakValue[] SuggestionValues =
+        CdmValues.Select(name => Off(CdmKey, name))
+                 .Append(Off(EngageKey, "ScoobeSystemSettingEnabled"))
+                 .Append(Off(AdvKey,    "Start_IrisRecommendations"))      // Start "recommended" feed
+                 .Append(Off(AdvKey,    "ShowSyncProviderNotifications"))  // OneDrive ads in Explorer
+                 .ToArray();
+
+    private static SystemStabilityService.TweakValue Off(string path, string name) =>
+        new(SystemStabilityService.Hive.CurrentUser, path, name, 0, RegistryValueKind.DWord, WindowsDefault: 1);
+
+    /// <summary>The values "Disable suggestions &amp; nags" manages (tests read the list).</summary>
+    internal static IReadOnlyList<SystemStabilityService.TweakValue> SuggestionValuesForTests => SuggestionValues;
+
+    /// <summary>The saved choice before this apply or restore: callers save it only after success.</summary>
+    private static bool WasOn()
+    {
+        try { return new SettingsService().DisableSuggestionsEnabled; }
+        catch { return false; }
+    }
+
     // ════════════════════════════════════════════════════════════════════════
     //  #3 — Consumer-content nags
     // ════════════════════════════════════════════════════════════════════════
@@ -100,18 +128,16 @@ public class Win11CleanupService
     {
         try
         {
-            using (var cdm = Registry.CurrentUser.CreateSubKey(CdmKey, writable: true))
+            // Before anything is written: is a value already at 0 Systema's own from an older version
+            // (Core/FeatureOriginalsRules.cs)? Then it's recorded as unknown, and Windows' default
+            // goes back for it later, as before.
+            var  known    = SystemStabilityService.FeatureOriginals(SystemStabilityService.PolicyOriginalsKey, SuggestionValues, WasOn());
+            bool upgrading = known.State == FeatureOriginalsState.OlderVersionSetIt;
+
+            foreach (var v in SuggestionValues)
             {
-                if (cdm == null) return TweakResult.Fail("Could not open ContentDeliveryManager key.");
-                foreach (var v in CdmValues)
-                    cdm.SetValue(v, 0, RegistryValueKind.DWord);
-            }
-            using (var eng = Registry.CurrentUser.CreateSubKey(EngageKey, writable: true))
-                eng?.SetValue("ScoobeSystemSettingEnabled", 0, RegistryValueKind.DWord);
-            using (var adv = Registry.CurrentUser.CreateSubKey(AdvKey, writable: true))
-            {
-                adv?.SetValue("Start_IrisRecommendations",   0, RegistryValueKind.DWord); // Start "recommended" feed
-                adv?.SetValue("ShowSyncProviderNotifications", 0, RegistryValueKind.DWord); // OneDrive ads in Explorer
+                SystemStabilityService.RecordOriginalIn(SystemStabilityService.PolicyOriginalsKey, v, upgrading);
+                SystemStabilityService.WriteValue(v, v.Value, v.Kind);
             }
 
             Log.Info("Win11Cleanup", "Consumer-content nags disabled");
@@ -129,23 +155,24 @@ public class Win11CleanupService
     {
         try
         {
-            // Windows default for every one of these values is 1 (enabled).
-            using (var cdm = Registry.CurrentUser.CreateSubKey(CdmKey, writable: true))
+            // Uninstall runs this for everyone: where Systema never changed them, nothing is touched.
+            var known = SystemStabilityService.FeatureOriginals(SystemStabilityService.PolicyOriginalsKey, SuggestionValues, WasOn());
+            if (known.State == FeatureOriginalsState.NeverChanged)
             {
-                if (cdm != null)
-                    foreach (var v in CdmValues)
-                        cdm.SetValue(v, 1, RegistryValueKind.DWord);
-            }
-            using (var eng = Registry.CurrentUser.CreateSubKey(EngageKey, writable: true))
-                eng?.SetValue("ScoobeSystemSettingEnabled", 1, RegistryValueKind.DWord);
-            using (var adv = Registry.CurrentUser.CreateSubKey(AdvKey, writable: true))
-            {
-                adv?.SetValue("Start_IrisRecommendations",     1, RegistryValueKind.DWord);
-                adv?.SetValue("ShowSyncProviderNotifications", 1, RegistryValueKind.DWord);
+                Log.Info("Win11Cleanup", $"Consumer-content nags left as they are ({known.Rule})");
+                return TweakResult.Ok("Windows suggestions and tips are as they were: Systema hadn't changed them.");
             }
 
-            Log.Info("Win11Cleanup", "Consumer-content nags restored to Windows defaults");
-            return TweakResult.Ok("Windows suggestions and tips restored to default.");
+            // Each value goes back to what it was before Systema (SystemStabilityService.PlanRestore):
+            // the recorded original, removed if it wasn't there, Windows' default (1) when an older
+            // version set it without a record, or left alone if it was changed since.
+            var outcomes = SuggestionValues
+                .Select(v => SystemStabilityService.RestoreValueIn(SystemStabilityService.PolicyOriginalsKey, v))
+                .GroupBy(o => o)
+                .Select(g => $"{g.Count()} {SystemStabilityService.Describe(g.Key)}");
+
+            Log.Info("Win11Cleanup", $"Consumer-content nags restored: {string.Join(", ", outcomes)}");
+            return TweakResult.Ok("Windows suggestions and tips are back to how they were before Systema.");
         }
         catch (Exception ex)
         {

@@ -51,10 +51,13 @@ public class SleepRulesTests
         Assert.Contains("IdleNapCpuThreshold                = 0.5,", vm);
         Assert.Contains("(under 0.5%) for 2 minutes", s);
 
-        // "more than 20%" (busy)
-        Assert.Equal(20, d.BusyMinimizedCpuThresholdPercent);
-        Assert.Contains("ReadInt(key, \"BusyMinimizedCpuThresholdPercent\", 20)", vm);
-        Assert.Contains("more than 20% of your CPU", s);
+        // "using the internet, or 80% of a CPU core" (busy, Core/BusyAppRules.cs); how much internet
+        // counts is a picker under Advanced timing & caps, so the text points there, not at a number.
+        Assert.Equal(0.8, Systema.Core.BusyAppRules.CoreShare);
+        Assert.Contains("using the internet, or 80% of a CPU core", s);
+        Assert.Contains("The internet use that counts is set under Advanced timing &amp; caps.", s);
+        Assert.DoesNotContain("KB/s", s);
+        Assert.DoesNotContain("BusyMinimizedCpuThresholdPercent", vm);   // the old 20%-of-the-whole-CPU setting is gone
     }
 
     // The switch used to control only the re-trims: every app was still trimmed as it napped.
@@ -64,7 +67,8 @@ public class SleepRulesTests
         string vm = Src("ViewModels", "TaskSleepViewModel.cs");
         Assert.Contains("TrimWorkingSet          = CompressDeepSleep,", vm);
         Assert.DoesNotContain("TrimWorkingSet          = true,", vm);
-        Assert.Contains("if (s.TrimWorkingSet) TrimProcessWorkingSet(handle);", Src("Services", "TaskSleepService.cs"));
+        // Only while memory is running low (0.7.399, NapMemoryTrimTests).
+        Assert.Contains("if (s.TrimWorkingSet && _napTrimsAllowed) TrimProcessWorkingSet(handle);", Src("Services", "TaskSleepService.cs"));
     }
 
     // Audio protection is a skip rule every nap path runs, so it's shown as always on, not a switch.

@@ -17,7 +17,7 @@
 //   7. Preview updates        — blocked
 //   8. CPU core efficiency    — forced core parking enabled
 //   9. Launch on startup      — Systema starts with Windows
-//  10. SMBv1 removed          — uninstalls the insecure legacy SMBv1 protocol if present
+//  10. SMBv1                  — left as it is (Core/SmbV1Rules.cs); removing it is a suggestion only
 //
 // The button is disabled (greyed) once all items are already applied.
 // It shows "Optimizing…" with loading state while running.
@@ -30,6 +30,7 @@
 // ════════════════════════════════════════════════════════════════════════════
 
 using System.Collections.ObjectModel;
+using System.Windows.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Microsoft.Win32;
@@ -250,6 +251,15 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
     [ObservableProperty] private string _ramUsageText = "—";
     [ObservableProperty] private string _statusMessage = "Loading…";
 
+    // ── Status line (Core/StatusLineRules.cs) ─────────────────────────────────
+    // Anything written to StatusMessage counts as a result to read; the 1-second refresh only
+    // clears the line when the rules allow, so "Applied" and "Couldn't apply" stay long enough
+    // to be seen (audit #19). Work in progress and failures are marked where they happen.
+    private readonly StatusLine _statusLine = new();
+    partial void OnStatusMessageChanged(string value) => _statusLine.Shown(StatusKind.Done);
+    private void ShowStatus(string text, StatusKind kind) { StatusMessage = text; _statusLine.Shown(kind); }
+    private void ShowRefreshStatus(string text) { if (_statusLine.RefreshMayReplace()) ShowStatus(text, StatusKind.Idle); }
+
     // ── Auto-Pilot ────────────────────────────────────────────────────────────
     [ObservableProperty] private bool   _isAutoPilotRunning;
     [ObservableProperty] private bool   _isAutoPilotApplied;
@@ -266,6 +276,22 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
     // Throttle: re-check auto-pilot status at most once every 30s during refresh ticks
     private DateTime _lastAutoPilotCheck = DateTime.MinValue;
     private int      _autoPilotCheckInFlight; // Interlocked flag
+
+    // ── Auto Pilot Mode: keeping each setting in place ────────────────────────
+    // The promise is "puts them back if anything changes them". That used to live only in
+    // Home's refresh, so it worked after a silent start (when nothing ever stopped that refresh)
+    // and stopped for good once the window had been opened and closed. And ONE drifted item
+    // re-ran the whole pass (services, DNS, DISM, gpupdate plus a Windows Update scan...), so an
+    // item that could never read done looped all of it every 30 s.
+    //
+    // Now this timer checks every 5 minutes whatever the window is doing, only the items that
+    // drifted are put back (each with its own apply, the same one the full pass uses), and an
+    // item that won't stay put is retried after 30 min, then 2 h, then every 8 h.
+    private static readonly TimeSpan KeeperInterval = TimeSpan.FromMinutes(5);
+    private readonly DispatcherTimer _keeperTimer;
+    // Per drifted item: how many times it has been put back since it last read done, and when.
+    // UI thread only (the checks and heals all run there).
+    private readonly Dictionary<string, (int Attempts, DateTime LastTry)> _healState = new();
 
     /// <summary>Live checklist shown inside the Auto-Pilot card.</summary>
     public ObservableCollection<AutoPilotItem> AutoPilotChecklist { get; } = new();
@@ -347,6 +373,17 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
         Activity.CollectionChanged += OnActivityChanged;
 
         LoadDeviceIdentity();
+
+        // Auto Pilot Mode's keeper: runs whatever page is up and whether or not the window is open.
+        // Off costs nothing (the tick returns at once). Skips the recommendation-only extras, which
+        // only the Suggestions feed on Home needs.
+        _keeperTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = KeeperInterval };
+        _keeperTimer.Tick += (_, _) =>
+        {
+            if (_settings.AutoPilotModeEnabled) _ = CheckAndHealAsync(withExtras: false);
+        };
+        _keeperTimer.Start();
+
         _ = InitAsync();
     }
 
@@ -526,31 +563,98 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
         catch (Exception ex) { _log.Warn("DashboardViewModel", $"RAM stats failed: {ex.Message}"); RamUsageText = "—"; }
 
         // Idle filler used to be "Systema is running · HH:mm", which was just the clock. Home now
-        // shows real live status, so the line stays empty until there's an actual message.
-        StatusMessage = string.Empty;
+        // shows real live status, so the line stays empty until there's an actual message. It
+        // used to be blanked here every second, so a message was gone before it could be read;
+        // now it's cleared only once the status-line rules say it has been up long enough.
+        ShowRefreshStatus(string.Empty);
 
         RefreshHomeStatus();
 
-        // Re-check Auto-Pilot status every 30 s so changes made in other tabs are
-        // reflected as soon as the user navigates back to the Dashboard.
-        // Acquire the Interlocked gate FIRST, then check the time inside the gate
-        // to avoid a race where two ticks both pass the >= 30 s check.
-        if (!IsAutoPilotRunning &&
-            Interlocked.CompareExchange(ref _autoPilotCheckInFlight, 1, 0) == 0)
+        // Re-check Auto Pilot every 30 s while Home is on screen, so the checklist reflects changes
+        // made on other pages. The 5-minute keeper covers every other moment. Both run on the UI
+        // thread and CheckAndHealAsync lets only one in at a time.
+        if (!IsAutoPilotRunning && (DateTime.Now - _lastAutoPilotCheck).TotalSeconds >= 30)
         {
-            if ((DateTime.Now - _lastAutoPilotCheck).TotalSeconds >= 30)
-            {
-                _lastAutoPilotCheck = DateTime.Now;
-                _ = CheckAutoPilotStatusAsync().ContinueWith(_ =>
-                    Interlocked.Exchange(ref _autoPilotCheckInFlight, 0));
-            }
-            else
-            {
-                Interlocked.Exchange(ref _autoPilotCheckInFlight, 0);
-            }
+            _lastAutoPilotCheck = DateTime.Now;
+            _ = CheckAndHealAsync(withExtras: true);
         }
 
         return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// One Auto Pilot check: refreshes the checklist and, in Auto Pilot Mode, puts back only what
+    /// drifted. Never two at once and never during a full pass. UI thread (the heals touch view
+    /// models); the checks themselves run on workers inside CheckAutoPilotStatusAsync.
+    /// </summary>
+    private async Task CheckAndHealAsync(bool withExtras)
+    {
+        if (IsAutoPilotRunning) return;
+        if (Interlocked.CompareExchange(ref _autoPilotCheckInFlight, 1, 0) != 0) return;
+        try
+        {
+            var items = (await CheckAutoPilotStatusAsync(withExtras))?.Items;
+            if (items == null || !_settings.AutoPilotModeEnabled || IsAutoPilotRunning) return;
+            if (await HealDriftedItemsAsync(items))
+                await CheckAutoPilotStatusAsync(withExtras: false);   // show what stuck
+        }
+        catch (Exception ex) { _log.Warn("DashboardViewModel", $"Auto Pilot check failed: {ex.Message}"); }
+        finally { Interlocked.Exchange(ref _autoPilotCheckInFlight, 0); }
+    }
+
+    /// <summary>How long to wait before putting an item back again when the last try didn't stick.</summary>
+    internal static TimeSpan HealRetryDelay(int attempts) => attempts switch
+    {
+        <= 0 => TimeSpan.Zero,
+        1    => TimeSpan.FromMinutes(30),
+        2    => TimeSpan.FromHours(2),
+        _    => TimeSpan.FromHours(8),
+    };
+
+    /// <summary>
+    /// Which drifted items to put back now. An item seen drifted for the first time is due at once;
+    /// one that is still drifted after being put back waits out <see cref="HealRetryDelay"/>, so
+    /// something that can never read done (a service Windows protects, a full drive) is retried a
+    /// few times a day instead of every check. An item that reads done again is forgotten.
+    /// Updates <paramref name="state"/> for the items it returns.
+    /// </summary>
+    internal static List<string> DueForHeal(IEnumerable<(string Label, bool IsDone)> items,
+        IDictionary<string, (int Attempts, DateTime LastTry)> state, DateTime now)
+    {
+        var due = new List<string>();
+        foreach (var (label, done) in items)
+        {
+            if (done) { state.Remove(label); continue; }
+            state.TryGetValue(label, out var st);
+            if (st.Attempts > 0 && now - st.LastTry < HealRetryDelay(st.Attempts)) continue;
+            due.Add(label);
+            state[label] = (st.Attempts + 1, now);
+        }
+        return due;
+    }
+
+    /// <summary>Puts back the drifted items that are due, each with its own apply. True if any ran.</summary>
+    private async Task<bool> HealDriftedItemsAsync(IReadOnlyList<AutoPilotItem> items)
+    {
+        var due = DueForHeal(items.Select(i => (i.Label, i.IsDone)), _healState, DateTime.UtcNow);
+        bool ran = false;
+        foreach (string label in due)
+        {
+            if (!_recMeta.TryGetValue(label, out var meta))
+            {
+                _log.Warn("DashboardViewModel", $"Auto Pilot: no apply action for '{label}', so it can't be put back");
+                continue;
+            }
+            int attempt = _healState[label].Attempts;
+            if (attempt == 1)
+                _log.Info("DashboardViewModel", $"Auto Pilot: '{label}' changed — putting it back");
+            else
+                _log.Warn("DashboardViewModel",
+                    $"Auto Pilot: '{label}' didn't stay put (try {attempt}); trying again in {HealRetryDelay(attempt).TotalHours:0.#} h if it still hasn't");
+            try { await meta.Apply(); ran = true; }
+            catch (Exception ex) { _log.Warn("DashboardViewModel", $"Auto Pilot: putting '{label}' back failed: {ex.Message}"); }
+        }
+        return ran;
     }
 
     // ── Auto-Pilot status check ───────────────────────────────────────────────
@@ -559,7 +663,22 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
     /// lands. Worker threads only: detection queries WMI.</summary>
     private static PcProfile CurrentPc() => Recommend.Instance.Profile ?? PcProfile.Detect();
 
-    private async Task CheckAutoPilotStatusAsync()
+    /// <summary>SMBv1's state for Core/SmbV1Rules.cs: a file check and a registry read.</summary>
+    private SmbV1Facts SmbV1Now() => new(
+        Installed:              _optFeatures.IsSMBv1Present(),
+        RemovalWaitsForRestart: _optFeatures.IsSMBv1RemovalPendingRestart());
+
+    /// <summary>One Auto Pilot check: the checklist items, and the suggestion-only extras when
+    /// they were read (null when they weren't).</summary>
+    private sealed record AutoPilotCheck(List<AutoPilotItem> Items, List<AutoPilotItem>? Extras);
+
+    /// <summary>
+    /// Checks every Auto Pilot item and refreshes the checklist. Returns what it found (null if the
+    /// check failed); healing is the caller's job (CheckAndHealAsync). <paramref name="withExtras"/>
+    /// also reads the recommendation-only suggestions, which only Home's feed needs; the background
+    /// keeper skips them (they include a slow Dell BIOS query) and the feed keeps its last copy.
+    /// </summary>
+    private async Task<AutoPilotCheck?> CheckAutoPilotStatusAsync(bool withExtras)
     {
         try
         {
@@ -574,18 +693,15 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
                 // the Recommended pills on each page use, so the two never disagree.
                 pc = CurrentPc();
 
-                // 1. Page file
-                var (initMb, _, isManaged) = _memoryService.GetPagefileSettings();
-                var (recommended, ramMb)   = _memoryService.GetRecommendedPagefileWithRam();
-                bool pgOk = MemoryService.PagefileMeetsRecommendation(initMb, isManaged, recommended);
-                if (!pgOk) pending++;
+                // 1. Page file (Core/PagefileRules.cs). One on another drive is left where it was put,
+                //    and so is one that wouldn't fit; the same rules decide the pass and the suggestion.
+                var pageFile = PagefileRules.Decide(_memoryService.GetPagefileFacts());
+                if (!pageFile.IsDone) pending++;
                 items.Add(new AutoPilotItem
                 {
                     Label  = "Page file",
-                    IsDone = pgOk,
-                    Detail = pgOk
-                        ? $"Optimized — {initMb / 1024} GB (based on your {ramMb / 1024} GB RAM)"
-                        : $"Set to {recommended / 1024} GB (based on your {ramMb / 1024} GB RAM)",
+                    IsDone = pageFile.IsDone,
+                    Detail = pageFile.Detail,
                 });
 
                 // 2. Privacy & background services — merged check: telemetry services
@@ -604,13 +720,13 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
                 // views can no longer disagree about whether the cleanup is complete.
                 string detail;
                 if (privacyOk)
-                    detail = "Telemetry blocked, recommended services disabled";
+                    detail = "Telemetry blocked, background services start only when needed";
                 else if (!telOk && !recOk)
-                    detail = $"Telemetry active and {remaining.Count} service(s) running: {Truncate(remaining)}";
+                    detail = $"Telemetry active, and {remaining.Count} service(s) not yet set to start only when needed: {Truncate(remaining)}";
                 else if (!telOk)
                     detail = "Telemetry services are active";
                 else
-                    detail = $"Still running: {Truncate(remaining)}";
+                    detail = $"Not yet set to start only when needed: {Truncate(remaining)}";
 
                 items.Add(new AutoPilotItem
                 {
@@ -642,9 +758,11 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
 
                 if (RecommendationRules.WantsHighPerformancePlan(pc))
                 {
-                    // Desktop: High Performance is the target plan.
-                    bool isHighPerf = plan.Contains("High Performance", StringComparison.OrdinalIgnoreCase)
-                                   || plan.Contains("Ultimate", StringComparison.OrdinalIgnoreCase);
+                    // Desktop: High Performance is the target plan. Judged by GUID, not the plan's
+                    // name: on non-English Windows an Ultimate copy's name never contains "Ultimate",
+                    // so this item never read done and Auto Pilot re-ran every 30 s, each time
+                    // making another copy (older versions).
+                    bool isHighPerf = _powerPlan.IsHighPerformanceActive();
                     if (!isHighPerf) pending++;
                     items.Add(new AutoPilotItem
                     {
@@ -664,17 +782,19 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
                     Detail = gbOk ? "Enabled" : "Disabled",
                 });
 
-                // 6. DNS — Cloudflare
-                string dns   = _dnsService.GetCurrentDns();
-                bool   dnsOk = dns.Contains("1.1.1.1");
+                // 6. DNS — Cloudflare. Judged on the SAME real adapters, with the SAME rules, as the
+                //    apply: a VPN or virtual adapter never counts, and DNS the user set themselves,
+                //    a network that needs its own DNS, or a work-domain PC counts as done (Systema
+                //    rightly leaves those alone), so none of them can keep the item pending forever.
+                var cf       = DnsService.Profiles.First(p => p.Primary == "1.1.1.1");
+                var dnsCheck = _dnsService.CheckForAutoPilot(cf);
+                bool dnsOk   = dnsCheck.IsDone;
                 if (!dnsOk) pending++;
                 items.Add(new AutoPilotItem
                 {
                     Label  = "DNS",
                     IsDone = dnsOk,
-                    Detail = dnsOk
-                        ? "Cloudflare (1.1.1.1)"
-                        : $"Current: {(string.IsNullOrWhiteSpace(dns) ? "System Default" : dns)}",
+                    Detail = dnsCheck.Detail,
                 });
 
                 // 7. Preview updates
@@ -684,7 +804,9 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
                 {
                     Label  = "Preview updates",
                     IsDone = prevOk,
-                    Detail = prevOk ? "Blocked" : "Preview builds allowed",
+                    // Blocking needs a restore point first (Core/PreviewBlockRules.cs): when Windows
+                    // couldn't make one, say so rather than "allowed".
+                    Detail = prevOk ? "Blocked" : WindowsUpdateTweaksService.WhyNotBlocked ?? "Preview updates allowed",
                 });
 
                 // 8. CPU core efficiency
@@ -707,16 +829,16 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
                     Detail = startOk ? "Enabled" : "Disabled",
                 });
 
-                // 10. SMBv1 removed — insecure legacy protocol
-                bool smb1Gone = !_optFeatures.IsSMBv1Present();
-                if (!smb1Gone) pending++;
+                // 10. SMBv1 (Core/SmbV1Rules.cs). Auto Pilot never removes it: Windows already does
+                //     that when nothing uses it, so one that's still here is probably needed by
+                //     something on the network. Every answer counts as done; while it's installed,
+                //     Home suggests removing it instead ("Remove SMBv1" below).
+                var smb1 = SmbV1Rules.Decide(SmbV1Now());
                 items.Add(new AutoPilotItem
                 {
-                    Label  = "SMBv1 removed",
-                    IsDone = smb1Gone,
-                    Detail = smb1Gone
-                        ? "Removed — not installed"
-                        : "Present — insecure legacy protocol (will be removed by Optimize)",
+                    Label  = "SMBv1",
+                    IsDone = true,
+                    Detail = smb1.Detail,
                 });
 
                 // 11. NTFS last-access timestamps disabled
@@ -782,9 +904,10 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
                         : "Default (~2s) — click Optimize to extend (restart to apply)",
                 });
 
-                // 16. Maximum system responsiveness (MMCSS SystemResponsiveness = 0) —
-                //     hands the CPU quanta Windows reserves for background work to
-                //     multimedia/foreground apps for steadier frame pacing. Restart to apply.
+                // 16. Maximum system responsiveness (MMCSS SystemResponsiveness = 10, the fastest
+                //     Windows honours: below 10 it uses 20) — hands the CPU quanta Windows reserves
+                //     for background work to multimedia/foreground apps for steadier frame pacing.
+                //     Restart to apply.
                 bool maxRespOk = _stability.IsMaxResponsivenessEnabled();
                 if (!maxRespOk) pending++;
                 items.Add(new AutoPilotItem
@@ -792,8 +915,8 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
                     Label  = "Maximum system responsiveness",
                     IsDone = maxRespOk,
                     Detail = maxRespOk
-                        ? "SystemResponsiveness = 0 — more CPU for foreground/multimedia"
-                        : "Default (20) — click Optimize to maximize (restart to apply)",
+                        ? "SystemResponsiveness 10, the fastest Windows allows"
+                        : "Not set yet (Windows' default is 20). Takes effect after a restart",
                 });
 
                 // 17. Stable timer resolution — forces a global 0.5 ms timer, DESKTOPS ONLY. On a
@@ -847,15 +970,23 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
             // ~2.4 s), the NVIDIA/Intel reads and the rest ran on the UI thread: the window sat
             // frozen for 5.5 s after launch (two overlapping checks), and Home hitched every 30 s.
             var extras = new List<AutoPilotItem>();
-            await RunOnLargeStackAsync(() =>
+            if (withExtras) await RunOnLargeStackAsync(() =>
             {
             extras.AddRange(new List<AutoPilotItem>
             {
                 new() { Label = "Disable Suggestions & nags",  IsDone = _win11.IsConsumerContentDisabled() },
                 new() { Label = "Disable web search in Start", IsDone = _win11.IsWebSearchDisabled() },
                 new() { Label = "Turn off Game Bar capture",  IsDone = _graphics.IsGameDvrDisabled() },
-                new() { Label = "GPU scheduling & windowed optimizations",
-                        IsDone = !_graphics.IsHagsEnabled() && !_graphics.IsWindowedOptimizationsEnabled() },
+                // Removing SMBv1 is the user's call (Core/SmbV1Rules.cs), so it's a suggestion only,
+                // shown while it's installed and not already removed this boot.
+                new() { Label = "Remove SMBv1",                IsDone = !SmbV1Rules.Decide(SmbV1Now()).SuggestRemoving },
+                // DLSS Frame Generation needs GPU scheduling, so on a card that has it Home asks
+                // only about windowed optimizations (RecommendationRules.WantsHagsOn).
+                RecommendationRules.WantsHagsOn(pc)
+                    ? new AutoPilotItem { Label = "Windowed game optimizations",
+                                          IsDone = !_graphics.IsWindowedOptimizationsEnabled() }
+                    : new AutoPilotItem { Label = "GPU scheduling & windowed optimizations",
+                                          IsDone = !_graphics.IsHagsEnabled() && !_graphics.IsWindowedOptimizationsEnabled() },
             });
 
             // NVIDIA LAPTOPS ONLY: cap FPS to the monitor's refresh rate. On a laptop, every frame
@@ -961,25 +1092,25 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
                 foreach (var item in items)
                     AutoPilotChecklist.Add(item);
 
-                _extraRecs.Clear();
-                _extraRecs.AddRange(extras);
+                // A check without extras keeps the feed's last copy rather than emptying it.
+                if (withExtras)
+                {
+                    _extraRecs.Clear();
+                    _extraRecs.AddRange(extras);
+                }
 
                 RebuildRecommendationsFromChecklist();
                 RunAutoPilotCommand.NotifyCanExecuteChanged();
 
-                // Auto-Pilot Mode enforcement: if the mode is on and any setting drifted
-                // (e.g. a Windows update reverted a policy), re-apply automatically.
-                if (_settings.AutoPilotModeEnabled && pending > 0 && !IsAutoPilotRunning)
-                {
-                    _log.Info("DashboardViewModel",
-                        $"Auto-Pilot Mode: {pending} setting(s) drifted — re-applying automatically");
-                    _ = RunAutoPilotAsync();
-                }
+                // (Auto Pilot Mode's re-apply moved to CheckAndHealAsync: per item, with back-off,
+                // instead of a full pass every time anything drifted.)
             });
+            return new AutoPilotCheck(items, withExtras ? extras : null);
         }
         catch (Exception ex)
         {
             _log.Warn("DashboardViewModel", $"CheckAutoPilotStatus: {ex.Message}");
+            return null;
         }
     }
 
@@ -1000,8 +1131,9 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
             value ? "Auto-Pilot Mode ON — applying settings and locking controls"
                   : "Auto-Pilot Mode OFF — controls unlocked");
 
-        RebuildRecommendationsFromChecklist();   // mode on hides the feed; off resurfaces it
+        RebuildRecommendationsFromChecklist();   // mode on hides Auto Pilot's own items; off resurfaces them
         RefreshHomeStatus();                     // header answers the click now, not next tick
+        _healState.Clear();                      // a fresh start for the keeper's back-off
 
         if (value)
             _ = RunAutoPilotAsync();
@@ -1023,20 +1155,18 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
             _log.Info("DashboardViewModel", "Auto-Pilot started");
             var pc = await Task.Run(CurrentPc);
 
-            // 1. Page file — set to the recommended size, but only when the current one falls short.
-            //    It used to be rewritten on every run, so turning Auto Pilot on replaced a 32 GB page
-            //    file the user had chosen with the 16 GB recommendation, even though the checklist
-            //    had already marked 32 GB as done.
-            var (recommended, ramMb) = _memoryService.GetRecommendedPagefileWithRam();
-            var (curInitMb, _, curManaged) = await Task.Run(() => _memoryService.GetPagefileSettings());
-            if (MemoryService.PagefileMeetsRecommendation(curInitMb, curManaged, recommended))
+            // 1. Page file: only what Core/PagefileRules.cs says. It used to be rewritten on every run
+            //    (a 32 GB page file the user chose became 16 GB), and then a page file on another
+            //    drive was replaced with one on C:, which could fill a small C:.
+            var pageFile = await Task.Run(() => PagefileRules.Decide(_memoryService.GetPagefileFacts()));
+            if (pageFile.Action == PagefileAction.Apply)
             {
-                _log.Info("DashboardViewModel", $"Page file left at {curInitMb / 1024} GB (meets the {recommended / 1024} GB recommendation)");
+                var r = await _memoryService.ConfigurePagefileAsync(pageFile.SizeMb, pageFile.SizeMb);
+                _log.Info("DashboardViewModel", $"Page file: {pageFile.Detail}: {r.Message}");
             }
             else
             {
-                await _memoryService.ConfigurePagefileAsync(recommended, recommended);
-                _log.Info("DashboardViewModel", $"Page file set to {recommended / 1024} GB (RAM: {ramMb / 1024} GB)");
+                _log.Info("DashboardViewModel", $"Page file left as it is ({pageFile.Rule}): {pageFile.Detail}");
             }
 
             // 2. Privacy cleanup — telemetry services + tasks AND every "Recommended"
@@ -1076,8 +1206,8 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
             var cloudflare = DnsService.Profiles.FirstOrDefault(p => p.Primary == "1.1.1.1");
             if (cloudflare != null)
             {
-                await _dnsService.ApplyProfileAsync(cloudflare);
-                _log.Info("DashboardViewModel", "DNS → Cloudflare");
+                var dnsResult = await _dnsService.ApplyProfileAsync(cloudflare, fromAutoPilot: true);
+                _log.Info("DashboardViewModel", $"DNS → Cloudflare: {dnsResult.Message}");
             }
 
             // 7. Block Windows preview updates
@@ -1092,18 +1222,10 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
             _settings.StartWithWindows = true;
             _log.Info("DashboardViewModel", "Start with Windows enabled");
 
-            // 10. Remove SMBv1 if present (DISM — may take 1-3 minutes)
-            if (_optFeatures.IsSMBv1Present())
-            {
-                StatusMessage = "Removing SMBv1 (insecure legacy protocol)… this may take a few minutes.";
-                _log.Info("DashboardViewModel", "SMBv1 present — removing via DISM");
-                var smb1Result = await _optFeatures.RemoveSMBv1Async();
-                _log.Info("DashboardViewModel", $"SMBv1 removal: {smb1Result.Message}");
-            }
-            else
-            {
-                _log.Info("DashboardViewModel", "SMBv1 not present — skipping removal");
-            }
+            // 10. SMBv1 is left as it is (Core/SmbV1Rules.cs): Windows removes it by itself when
+            //     nothing uses it, so one that's still here is probably needed by an old NAS drive or
+            //     a printer. Removing it is a Home suggestion instead, never part of this pass.
+            _log.Info("DashboardViewModel", $"SMBv1 left as it is: {SmbV1Rules.Decide(SmbV1Now()).Rule}");
 
             // 11. Disable NTFS last-access timestamps
             if (!_stability.IsNtfsLastAccessDisabled())
@@ -1160,9 +1282,9 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
                 _log.Info("DashboardViewModel", "GPU recovery timeout extended (Auto-Pilot)");
             }
 
-            // 16. Maximum system responsiveness — set MMCSS SystemResponsiveness to 0.
-            // Persist the opt-in so GameBooster's VSync self-heal keeps the 0 instead of
-            // reverting it to 20. Takes effect on the next restart.
+            // 16. Maximum system responsiveness — set MMCSS SystemResponsiveness to 10 (the
+            // fastest Windows honours). Persist the opt-in so GameBooster's VSync self-heal keeps
+            // it instead of reverting it to 20. Takes effect on the next restart.
             if (!_stability.IsMaxResponsivenessEnabled())
             {
                 await _stability.EnableMaxResponsivenessAsync();
@@ -1193,18 +1315,18 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
             }
 
             _log.Info("DashboardViewModel", "Auto-Pilot completed successfully");
-            StatusMessage = "Auto-Pilot complete — your PC is fully optimized.";
+            StatusMessage = "Auto-Pilot complete. Your PC is fully optimized.";
         }
         catch (Exception ex)
         {
             _log.Error("DashboardViewModel", "Auto-Pilot failed", ex);
-            StatusMessage = $"Auto-Pilot partially applied — one or more steps failed: {ex.Message}";
+            ShowStatus($"Auto Pilot applied only part of it. A step failed: {ex.Message}", StatusKind.Problem);
         }
         finally
         {
             IsAutoPilotRunning = false;
             // Re-check all settings so the checklist and button state update
-            await CheckAutoPilotStatusAsync();
+            await CheckAutoPilotStatusAsync(withExtras: true);
             // Notify ViewModels that depend on post-run state (e.g. ServicesViewModel
             // refreshing the merged Privacy & Background Services toggle reflection).
             SettingsService.RaiseOptimizationsApplied();
@@ -1238,9 +1360,10 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
     {
         ["Page file"] = ("Set an optimized page file",
             "A fixed page file sized to your RAM stops Windows resizing it on the fly, which avoids stutters when memory fills up.",
-            async () => { var (rec, _) = _memoryService.GetRecommendedPagefileWithRam(); await _memoryService.ConfigurePagefileAsync(rec, rec); }),
+            async () => { var d = await Task.Run(() => PagefileRules.Decide(_memoryService.GetPagefileFacts()));
+                          if (d.Action == PagefileAction.Apply) await _memoryService.ConfigurePagefileAsync(d.SizeMb, d.SizeMb); }),
         ["Privacy & background services"] = ("Turn off data collection and bloat services",
-            "Disables the telemetry and background services that quietly collect data and use resources, with nothing you would miss.",
+            "Turns off telemetry and sets background services you rarely use to start only when something needs them. Scanning, Mobile Hotspot, casting and the touch keyboard still work when you use them.",
             async () => await _serviceControl.DisablePrivacyAndRecommendedAsync(_gameBooster.GamesInstalled)),
         ["No Telemetry Pro"] = ("Turn off all Windows telemetry",
             "Goes beyond the service cleanup and switches off Windows' telemetry policies, error reporting, and scheduled data-collection tasks, so the OS stops gathering and sending usage data.",
@@ -1253,7 +1376,7 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
             () => { _settings.GameBoosterEnabled = true; _gameBooster.SetEnabled(true); return Task.CompletedTask; }),
         ["DNS"] = ("Use Cloudflare DNS (1.1.1.1)",
             "Cloudflare's 1.1.1.1 resolver is usually faster and more private than your default DNS, so pages and games connect quicker.",
-            async () => { var cf = DnsService.Profiles.FirstOrDefault(p => p.Primary == "1.1.1.1"); if (cf != null) await _dnsService.ApplyProfileAsync(cf); }),
+            async () => { var cf = DnsService.Profiles.FirstOrDefault(p => p.Primary == "1.1.1.1"); if (cf != null) await _dnsService.ApplyProfileAsync(cf, fromAutoPilot: true); }),
         ["Preview updates"] = ("Block Windows preview updates",
             "Keeps you on stable Windows releases instead of the buggy preview and insider builds.",
             async () => await _wuTweaks.BlockPreviewUpdatesAsync()),
@@ -1263,15 +1386,17 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
         ["Launch on startup"] = ("Start Systema with Windows",
             "Lets Systema start with Windows so your optimizations stay applied and maintained from the moment you log in.",
             () => { _settings.StartWithWindows = true; return Task.CompletedTask; }),
-        ["SMBv1 removed"] = ("Remove the insecure SMBv1 protocol",
-            "SMBv1 is an old, insecure file-sharing protocol and a known security risk. Removing it closes that hole with no downside on a modern PC.",
-            async () => { if (_optFeatures.IsSMBv1Present()) await _optFeatures.RemoveSMBv1Async(); }),
+        // Auto Pilot's SMBv1 line always reads done (Core/SmbV1Rules.cs): it never removes SMBv1.
+        ["SMBv1"] = ("Leave SMBv1 as it is",
+            "Auto Pilot doesn't remove SMBv1. Windows removes it by itself when nothing uses it, so if it's still here, something on your network probably needs it.",
+            () => Task.CompletedTask),
         ["NTFS last-access timestamps"] = ("Stop NTFS last-access writes",
             "Stops Windows writing a timestamp every time a file is read, which cuts needless disk writes and wear.",
             async () => { if (!_stability.IsNtfsLastAccessDisabled()) await _stability.DisableNtfsLastAccessAsync(); }),
         ["Foreground priority boost"] = ("Boost the app you're using",
             "Gives the active window a bigger share of CPU, so it stays responsive even when something heavy runs in the background.",
-            async () => { if (!_stability.IsForegroundBoostEnabled()) { await _stability.EnableForegroundBoostAsync(); _settings.ForegroundBoostEnabled = true; } }),
+            // Through the Systema Engine page, like Launch Boost, so its switch shows it.
+            () => _taskSleepVm.TurnOnForegroundBoostAsync()),
         ["Launch Boost"] = ("Speed up app launches",
             "Gives apps a quick priority boost the moment they launch so they open faster, then hands control back to Windows.",
             () => { if (!_taskSleepVm.IsEnabled || !_taskSleepVm.LaunchBoostEnabled) _taskSleepVm.EnableLaunchBoost(); return Task.CompletedTask; }),
@@ -1287,7 +1412,8 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
             () => { if (!_graphics.IsTdrDelayExtended()) _graphics.SetTdrDelayExtended(true); return Task.CompletedTask; }),
         ["Maximum system responsiveness"] = ("Maximize system responsiveness",
             "Hands the CPU time Windows reserves for background work over to your foreground and multimedia apps, for steadier frame pacing.",
-            async () => { if (!_stability.IsMaxResponsivenessEnabled()) { await _stability.EnableMaxResponsivenessAsync(); _settings.MaxResponsivenessEnabled = true; } }),
+            // Through the Systema Engine page, so its switch shows it.
+            () => _taskSleepVm.TurnOnMaxResponsivenessAsync()),
         ["Stable timer resolution"] = ("Force a stable 0.5 ms system timer",
             "Pins Windows to a steady high-resolution timer so frame pacing and input timing stay consistent instead of drifting. Best on a desktop, and it takes effect after a restart.",
             () => { if (!_graphics.IsTimerResolutionForced()) _graphics.SetTimerResolution(true); return Task.CompletedTask; }),
@@ -1305,6 +1431,9 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
         ["Disable web search in Start"] = ("Turn off web results in Start search",
             "Removes Bing web results from Start menu search so it only searches your PC, which makes Start search quicker and more private.",
             async () => await _win11.DisableWebSearchAsync()),
+        ["Remove SMBv1"] = ("Remove SMBv1 if nothing on your network needs it",
+            "SMBv1 is an old file-sharing protocol with known security holes. Windows removes it by itself once nothing has used it for a while, so if it's still here, something might: an old NAS drive, a router's USB storage, or a printer that scans to a shared folder. Remove it only if none of those are on your network. It finishes after a restart.",
+            async () => { if (SmbV1Rules.Decide(SmbV1Now()).SuggestRemoving) await _optFeatures.RemoveSMBv1Async(); }),
         ["Turn off Game Bar capture"] = ("Turn off Game Bar background capture",
             "Stops Windows' Game Bar and Game DVR from recording in the background, removing the constant CPU and disk overhead it adds while you game. Restart any open games to apply.",
             () => { if (!_graphics.IsGameDvrDisabled()) _graphics.SetGameDvrDisabled(true); return Task.CompletedTask; }),
@@ -1337,6 +1466,13 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
             "Turns off Hardware-accelerated GPU scheduling and Optimizations for windowed games. How it helps: both add an extra layer to how frames are scheduled and presented, so turning them off keeps the graphics path simpler with fewer moving parts to glitch, which is more stable on many setups. Possible issue: on some capable GPUs these features can actually lower latency and smooth frame delivery, so if your games felt better with them on, you can re-enable them on the Graphics page. GPU scheduling needs a PC restart, and open games need restarting.",
             () => {
                 if (_graphics.IsHagsEnabled()) { _graphics.SetHags(false); _settings.GraphicsHagsPref = 0; }
+                if (_graphics.IsWindowedOptimizationsEnabled()) { _graphics.SetWindowedOptimizations(false); _settings.GraphicsWindowedOptPref = 0; }
+                return Task.CompletedTask;
+            }),
+        // The same suggestion on a card with DLSS Frame Generation, which needs GPU scheduling on.
+        ["Windowed game optimizations"] = ("Turn off windowed game optimizations",
+            "Turns off Optimizations for windowed games, which adds an extra layer to how frames are presented, so the graphics path stays simpler and more stable on many setups. Hardware-accelerated GPU scheduling stays on, because DLSS Frame Generation on your NVIDIA card needs it. If your games felt better with this on, you can turn it back on from the Graphics page. Open games need restarting.",
+            () => {
                 if (_graphics.IsWindowedOptimizationsEnabled()) { _graphics.SetWindowedOptimizations(false); _settings.GraphicsWindowedOptPref = 0; }
                 return Task.CompletedTask;
             }),
@@ -1422,7 +1558,8 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
 
     /// <summary>Rebuilds the status line + the visible recommendation feed from the current
     /// checklist (already computed by the background pass). UI thread only. When Auto Pilot Mode
-    /// is on the feed is empty (the engine manages everything, so the "all set" state shows).</summary>
+    /// is on, its own items are left to it and only the extras it never applies show
+    /// (Core/SuggestionQueueRules.cs).</summary>
     private void RebuildRecommendationsFromChecklist()
     {
         int applied = AutoPilotChecklist.Count(i => i.IsDone);
@@ -1435,33 +1572,43 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
             : (total > 0 ? $"Off · {applied} of {total} optimizations applied" : "Checking…");
 
         Recommendations.Clear();
-        if (!AutoPilotModeEnabled)
+        // Auto-Pilot checklist items first, then the recommendation-only extras (Suggestions &
+        // nags, Start web search). Which show is Core/SuggestionQueueRules.cs: with Auto Pilot on,
+        // its own items are left to it but the extras it never applies still show (the whole feed
+        // used to go empty, so those were never seen). The view shows one at a time, so there is
+        // no cap: the whole pending set is queued up and the user steps through it with the arrows.
+        var queue = AutoPilotChecklist.Select(item => (Item: item, IsAutoPilotItem: true))
+                    .Concat(_extraRecs.Select(item => (Item: item, IsAutoPilotItem: false)));
+        foreach (var (item, isAutoPilotItem) in queue)
         {
-            // Auto-Pilot checklist items first, then the recommendation-only extras (Suggestions &
-            // nags, Start web search). The view shows one at a time, so there is no cap — the whole
-            // pending set is queued up and the user steps through it with the arrows.
-            foreach (var item in AutoPilotChecklist.Concat(_extraRecs))
-            {
-                if (item.IsDone || _dismissed.Contains(item.Label)) continue;
+            var decision = SuggestionQueueRules.Decide(new SuggestionQueueFacts(
+                IsDone:          item.IsDone,
+                Dismissed:       _dismissed.Contains(item.Label),
+                IsAutoPilotItem: isAutoPilotItem,
+                AutoPilotOn:     AutoPilotModeEnabled));
+            if (!decision.Show) continue;
 
-                // INVARIANT: everything Auto-Pilot does must also appear in Suggestions.
-                // That is held together by a Label string matching across three places (the
-                // checklist, BuildRecMeta, and the dismissed set), so a one-word rename in
-                // either place drops the item out of Suggestions silently. Log it rather than
-                // continuing quietly, so the break is visible instead of invisible.
-                if (!_recMeta.TryGetValue(item.Label, out var meta))
-                {
-                    _log.Warn("DashboardViewModel",
-                              $"No suggestion metadata for '{item.Label}' - it will not appear in " +
-                              "Suggestions. Every Auto-Pilot item needs a BuildRecMeta entry.");
-                    continue;
-                }
-                Recommendations.Add(new Recommendation { Label = item.Label, Title = meta.Title, Why = meta.Why });
+            // INVARIANT: everything Auto-Pilot does must also appear in Suggestions.
+            // That is held together by a Label string matching across three places (the
+            // checklist, BuildRecMeta, and the dismissed set), so a one-word rename in
+            // either place drops the item out of Suggestions silently. Log it rather than
+            // continuing quietly, so the break is visible instead of invisible.
+            if (!_recMeta.TryGetValue(item.Label, out var meta))
+            {
+                _log.Warn("DashboardViewModel",
+                          $"No suggestion metadata for '{item.Label}' - it will not appear in " +
+                          "Suggestions. Every Auto-Pilot item needs a BuildRecMeta entry.");
+                continue;
             }
+            Recommendations.Add(new Recommendation { Label = item.Label, Title = meta.Title, Why = meta.Why });
         }
         HasRecommendations = Recommendations.Count > 0;
+        AllSetText = SuggestionQueueRules.AllSetText(AutoPilotModeEnabled);
         SyncCurrentRec();
     }
+
+    /// <summary>What "You're all set" says: Auto Pilot only gets the credit while it's on.</summary>
+    [ObservableProperty] private string _allSetText = SuggestionQueueRules.AllSetText(false);
 
     /// <summary>Points the focus card at the current queue position, clamping the index after the
     /// list changes (apply/dismiss/re-check shrink it) so the card always lands on a real item.</summary>
@@ -1502,7 +1649,12 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
         SyncCurrentRec();
     }
 
-    /// <summary>Applies a single recommendation, then re-checks so the next one surfaces.</summary>
+    /// <summary>
+    /// Applies a single recommendation, then runs its own check again and says what really
+    /// happened (Core/SuggestionResultRules.cs). It used to say "Applied" whatever happened, and a
+    /// failure only went to the log (audit #20). One that didn't stick comes back into the list,
+    /// because the re-check still reads it as not done.
+    /// </summary>
     [RelayCommand]
     private async Task ApplyRecommendation(Recommendation? rec)
     {
@@ -1510,14 +1662,26 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
         Recommendations.Remove(rec);                       // snappy: drop it right away
         HasRecommendations = Recommendations.Count > 0;
         SyncCurrentRec();                                  // advance the card before the slow apply
-        try
+        ShowStatus($"Applying: {rec.Title}...", StatusKind.Working);
+
+        string? error = null;
+        try { await meta.Apply(); }
+        catch (Exception ex)
         {
-            await meta.Apply();
-            StatusMessage = $"Applied: {rec.Title}";
-            _log.Info("DashboardViewModel", $"Recommendation applied: {rec.Label}");
+            error = ex.Message;
+            _log.Warn("DashboardViewModel", $"ApplyRecommendation '{rec.Label}' failed: {ex.Message}");
         }
-        catch (Exception ex) { _log.Warn("DashboardViewModel", $"ApplyRecommendation '{rec.Label}' failed: {ex.Message}"); }
-        await CheckAutoPilotStatusAsync();                 // refresh state + surface the next item
+
+        // Refresh state + surface the next item, and read this one's own check again.
+        var check = await CheckAutoPilotStatusAsync(withExtras: true);
+        bool? doneNow = null;
+        if (check != null)
+            doneNow = check.Items.Concat(check.Extras ?? new List<AutoPilotItem>())
+                                 .FirstOrDefault(i => i.Label == rec.Label)?.IsDone;
+        var decision = SuggestionResultRules.Decide(new SuggestionFacts(error, doneNow));
+        var (text, kind) = SuggestionResultRules.Message(decision, rec.Title, error);
+        ShowStatus(text, kind);
+        _log.Info("DashboardViewModel", $"Recommendation '{rec.Label}': {decision.Rule}");
     }
 
     /// <summary>Dismisses a recommendation (persisted) and surfaces the next one.</summary>

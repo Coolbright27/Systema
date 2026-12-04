@@ -1,312 +1,140 @@
-<!-- AllowsTransparency removed — see MainWindow.xaml VSync warning comment.
-     Layered windows break NVIDIA driver-level VSync for the foreground game. -->
+<!-- A standard Windows window, like the Activity log: Windows' own title bar (ThemeManager.FollowTheme
+     keeps it light or dark with the theme) and the app's palette.
+     Every style and brush is a DynamicResource on purpose: a crash report must open even when
+     something is badly wrong, and a missing DynamicResource just leaves the default look where a
+     missing StaticResource would throw. For the same reason the cards are plain borders, not the
+     Card style (which carries the page entrance animation).
+     No AllowsTransparency: see MainWindow.xaml's VSync warning. -->
 <Window x:Class="Systema.Views.CrashReportWindow"
         TextOptions.TextFormattingMode="Display"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Systema — Crash Report"
-        Height="700" Width="780"
-        MinHeight="540" MinWidth="600"
-        WindowStyle="None"
-        Background="#0F0F10"
+        Title="Crash report - Systema"
+        Height="700" Width="800"
+        MinHeight="520" MinWidth="640"
         WindowStartupLocation="CenterScreen"
+        Background="{DynamicResource BgPrimaryBrush}"
+        WindowStyle="SingleBorderWindow"
+        ResizeMode="CanResize"
         Topmost="True">
-    <WindowChrome.WindowChrome>
-        <WindowChrome CaptionHeight="0"
-                      CornerRadius="0"
-                      GlassFrameThickness="0"
-                      ResizeBorderThickness="6"
-                      UseAeroCaptionButtons="False"/>
-    </WindowChrome.WindowChrome>
 
-    <Border Background="#0F0F10"
-            BorderBrush="#EF4444"
-            BorderThickness="1">
+    <Grid Margin="28,24,28,24">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>                   <!-- 0: header -->
+            <RowDefinition Height="16"/>
+            <RowDefinition Height="Auto"/>                   <!-- 2: the error -->
+            <RowDefinition Height="Auto"/>                   <!-- 3: "Stack trace" -->
+            <RowDefinition Height="2*" MinHeight="110"/>     <!-- 4: stack trace -->
+            <RowDefinition Height="Auto"/>                   <!-- 5: "Recent activity" -->
+            <RowDefinition Height="1*" MinHeight="80"/>      <!-- 6: recent activity -->
+            <RowDefinition Height="12"/>
+            <RowDefinition Height="Auto"/>                   <!-- 8: where it was saved -->
+            <RowDefinition Height="16"/>
+            <RowDefinition Height="Auto"/>                   <!-- 10: buttons -->
+        </Grid.RowDefinitions>
 
-        <Grid>
-            <Grid.RowDefinitions>
-                <RowDefinition Height="48"/>
-                <RowDefinition Height="*"/>
-                <RowDefinition Height="Auto"/>
-            </Grid.RowDefinitions>
-
-            <!-- ── Title Bar ── -->
-            <Border Grid.Row="0"
-                    Background="#0B0B0C"
-                    MouseLeftButtonDown="TitleBar_MouseDown">
-                <Grid Margin="16,0">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <!-- Red warning dot -->
-                        <Ellipse Width="12" Height="12" Fill="#EF4444" Margin="0,0,10,0">
-                            <Ellipse.Effect>
-                                <DropShadowEffect Color="#EF4444" BlurRadius="8" ShadowDepth="0"/>
-                            </Ellipse.Effect>
-                        </Ellipse>
-                        <TextBlock Text="SYSTEMA" FontWeight="Bold" FontSize="13"
-                                   Foreground="#E8EAF0" VerticalAlignment="Center"/>
-                        <TextBlock Text="  ·  Crash Report" FontSize="13"
-                                   Foreground="#6B7A99" VerticalAlignment="Center"/>
-                    </StackPanel>
-                    <Button Grid.Column="1" Click="Close_Click" Width="32" Height="32"
-                            Background="Transparent" BorderThickness="0">
-                        <TextBlock Text="✕" FontSize="12" Foreground="#6B7A99"/>
-                    </Button>
-                </Grid>
-            </Border>
-
-            <!-- ── Body ── -->
-            <Grid Grid.Row="1" Margin="24,20,24,8">
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto"/>   <!-- Header -->
-                    <RowDefinition Height="14"/>     <!-- spacer -->
-                    <RowDefinition Height="Auto"/>   <!-- Error card -->
-                    <RowDefinition Height="12"/>     <!-- spacer -->
-                    <RowDefinition Height="2*"/>     <!-- Stack trace (2/3 of remaining) -->
-                    <RowDefinition Height="8"/>      <!-- spacer -->
-                    <RowDefinition Height="1*" MinHeight="90"/>  <!-- Recent activity (1/3) -->
-                </Grid.RowDefinitions>
-
-                <!-- Header -->
-                <StackPanel Grid.Row="0">
-                    <TextBlock Text="Systema encountered an unexpected error"
-                               FontSize="18" FontWeight="SemiBold"
-                               Foreground="#E8EAF0" FontFamily="Segoe UI Variable Text, Segoe UI"/>
-                    <TextBlock x:Name="SubtitleText"
-                               Text="The application has stopped working. A crash report has been saved."
-                               FontSize="13" Foreground="#6B7A99" FontFamily="Segoe UI Variable Text, Segoe UI"
-                               TextWrapping="Wrap" Margin="0,6,0,0"/>
-                </StackPanel>
-
-                <!-- Error summary card -->
-                <Border Grid.Row="2"
-                        Background="#161617"
-                        BorderBrush="#EF4444"
-                        BorderThickness="0,0,0,3"
-                        CornerRadius="8"
-                        Padding="16,12">
-                    <Grid>
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="5"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="8"/>
-                            <RowDefinition Height="Auto"/>
-                        </Grid.RowDefinitions>
-                        <TextBlock Grid.Row="0" Text="ERROR" FontSize="10" FontWeight="Bold"
-                                   Foreground="#EF4444" FontFamily="Segoe UI Variable Text, Segoe UI" Margin="0,0,0,0"/>
-                        <TextBlock Grid.Row="2" x:Name="ErrorMessageText"
-                                   Text="Unknown error"
-                                   FontSize="13" Foreground="#E8EAF0"
-                                   FontFamily="Consolas"
-                                   TextWrapping="Wrap"/>
-                        <!-- System info line -->
-                        <TextBlock Grid.Row="4" x:Name="SystemInfoText"
-                                   Text=""
-                                   FontSize="11" Foreground="#4A5A78"
-                                   FontFamily="Consolas"/>
-                    </Grid>
-                </Border>
-
-                <!-- Stack Trace -->
-                <Grid Grid.Row="4">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="6"/>
-                        <RowDefinition Height="*"/>
-                    </Grid.RowDefinitions>
-                    <TextBlock Grid.Row="0"
-                               Text="Stack trace"
-                               FontSize="11" FontWeight="SemiBold"
-                               Foreground="#6B7A99" FontFamily="Segoe UI Variable Text, Segoe UI"/>
-                    <Border Grid.Row="2"
-                            Background="#171718"
-                            BorderBrush="#262628"
-                            BorderThickness="1"
-                            CornerRadius="8">
-                        <ScrollViewer VerticalScrollBarVisibility="Auto"
-                                      HorizontalScrollBarVisibility="Auto"
-                                      Padding="12,10">
-                            <TextBlock x:Name="StackTraceText"
-                                       FontFamily="Consolas"
-                                       FontSize="11"
-                                       Foreground="#8A9ABB"
-                                       TextWrapping="NoWrap"
-                                       LineHeight="18"/>
-                        </ScrollViewer>
-                    </Border>
-                </Grid>
-
-                <!-- Recent Activity -->
-                <Grid Grid.Row="6">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="6"/>
-                        <RowDefinition Height="*"/>
-                    </Grid.RowDefinitions>
-                    <TextBlock Grid.Row="0"
-                               Text="Recent activity"
-                               FontSize="11" FontWeight="SemiBold"
-                               Foreground="#6B7A99" FontFamily="Segoe UI Variable Text, Segoe UI"/>
-                    <Border Grid.Row="2"
-                            Background="#171718"
-                            BorderBrush="#262628"
-                            BorderThickness="1"
-                            CornerRadius="8">
-                        <ScrollViewer VerticalScrollBarVisibility="Auto"
-                                      Padding="12,10">
-                            <TextBlock x:Name="LogText"
-                                       FontFamily="Consolas"
-                                       FontSize="11"
-                                       Foreground="#8A9ABB"
-                                       TextWrapping="Wrap"
-                                       LineHeight="18"/>
-                        </ScrollViewer>
-                    </Border>
-                </Grid>
-            </Grid>
-
-            <!-- ── Footer Actions ── -->
-            <Border Grid.Row="2"
-                    Background="#0B0B0C"
-                    CornerRadius="0,0,12,12"
-                    Padding="24,14">
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-
-                    <!-- Crash report path -->
-                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                        <TextBlock Text="Crash report saved to:"
-                                   FontSize="10" Foreground="#6B7A99" FontFamily="Segoe UI Variable Text, Segoe UI"
-                                   Margin="0,0,0,3"/>
-                        <TextBlock x:Name="CrashPathText"
-                                   FontSize="11" Foreground="#38BDF8"
-                                   FontFamily="Consolas"
-                                   TextTrimming="CharacterEllipsis"
-                                   MouseLeftButtonDown="OpenLogsFolder_Click"
-                                   ToolTip="Click to open the logs folder"/>
-                    </StackPanel>
-
-                    <!-- Action buttons -->
-                    <StackPanel Grid.Column="1" Orientation="Horizontal">
-
-                        <!-- Copy Report -->
-                        <Button x:Name="CopyButton"
-                                Content="Copy report"
-                                Click="CopyReport_Click"
-                                Background="#262628"
-                                Foreground="#E8EAF0"
-                                BorderThickness="0"
-                                Padding="14,9"
-                                FontFamily="Segoe UI Variable Text, Segoe UI"
-                                FontSize="13"
-                                Margin="0,0,10,0">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border Background="{TemplateBinding Background}"
-                                            CornerRadius="6"
-                                            Padding="{TemplateBinding Padding}">
-                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <ControlTemplate.Triggers>
-                                        <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter Property="Background" Value="#3A3A3D"/>
-                                        </Trigger>
-                                    </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                            </Button.Template>
-                        </Button>
-
-                        <!-- Open Logs Folder -->
-                        <Button x:Name="OpenFolderButton"
-                                Content="Open logs folder"
-                                Click="OpenLogsFolder_Click"
-                                Background="#262628"
-                                Foreground="#E8EAF0"
-                                BorderThickness="0"
-                                Padding="14,9"
-                                FontFamily="Segoe UI Variable Text, Segoe UI"
-                                FontSize="13"
-                                Margin="0,0,10,0">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border Background="{TemplateBinding Background}"
-                                            CornerRadius="6"
-                                            Padding="{TemplateBinding Padding}">
-                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <ControlTemplate.Triggers>
-                                        <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter Property="Background" Value="#3A3A3D"/>
-                                        </Trigger>
-                                    </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                            </Button.Template>
-                        </Button>
-
-                        <!-- Join Discord -->
-                        <Button x:Name="DiscordButton"
-                                Content="Join Discord"
-                                Click="Discord_Click"
-                                Background="#5865F2"
-                                Foreground="White"
-                                BorderThickness="0"
-                                Padding="14,9"
-                                FontFamily="Segoe UI Variable Text, Segoe UI"
-                                FontWeight="SemiBold"
-                                FontSize="13"
-                                Margin="0,0,10,0">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border Background="{TemplateBinding Background}"
-                                            CornerRadius="6"
-                                            Padding="{TemplateBinding Padding}">
-                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <ControlTemplate.Triggers>
-                                        <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter Property="Background" Value="#6B77F4"/>
-                                        </Trigger>
-                                    </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                            </Button.Template>
-                        </Button>
-
-                        <!-- Close Systema -->
-                        <Button x:Name="CloseButton"
-                                Content="Close Systema"
-                                Click="Close_Click"
-                                Background="#EF4444"
-                                Foreground="White"
-                                BorderThickness="0"
-                                Padding="14,9"
-                                FontFamily="Segoe UI Variable Text, Segoe UI"
-                                FontWeight="SemiBold"
-                                FontSize="13">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border Background="{TemplateBinding Background}"
-                                            CornerRadius="6"
-                                            Padding="{TemplateBinding Padding}">
-                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <ControlTemplate.Triggers>
-                                        <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter Property="Background" Value="#D6677C"/>
-                                        </Trigger>
-                                    </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                            </Button.Template>
-                        </Button>
-                    </StackPanel>
-                </Grid>
-            </Border>
+        <!-- Header: Windows' error icon beside what happened, the way its own error dialogs lead -->
+        <Grid Grid.Row="0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock Grid.Column="0" x:Name="HeaderIcon" Text="&#xEB90;"
+                       FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="32"
+                       Foreground="{DynamicResource AccentRedBrush}"
+                       VerticalAlignment="Top" Margin="0,0,16,0"/>
+            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                <TextBlock x:Name="HeadingText" Text="Systema ran into a problem and needs to close"
+                           Style="{DynamicResource HeadingMedium}" TextWrapping="Wrap"/>
+                <TextBlock x:Name="SubtitleText"
+                           Text="A crash report was saved. To help get it fixed, copy the report and paste it in our Discord."
+                           Style="{DynamicResource BodyText}"
+                           Foreground="{DynamicResource TextSecondaryBrush}"
+                           TextWrapping="Wrap" Margin="0,4,0,0"/>
+            </StackPanel>
         </Grid>
-    </Border>
+
+        <!-- The error, as a Windows error bar: a red tint with the message first (a yellow
+             warning tint for a previous session's crash, set in code) -->
+        <Border Grid.Row="2" x:Name="ErrorBar" Background="{DynamicResource CriticalBackgroundBrush}"
+                BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
+                CornerRadius="4" Padding="16,12">
+            <StackPanel>
+                <TextBlock x:Name="ErrorMessageText" Text="Unknown error"
+                           Style="{DynamicResource BodyText}" FontWeight="SemiBold"
+                           TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="80"/>
+                <TextBlock x:Name="SystemInfoText" Text=""
+                           Style="{DynamicResource CaptionText}"
+                           Foreground="{DynamicResource TextSecondaryBrush}"
+                           TextWrapping="Wrap" Margin="0,4,0,0"/>
+            </StackPanel>
+        </Border>
+
+        <!-- Stack trace (code, so a code font) -->
+        <TextBlock Grid.Row="3" x:Name="StackTraceLabel" Text="Stack trace"
+                   Style="{DynamicResource HeadingSmall}" Margin="0,20,0,8"/>
+        <Border Grid.Row="4" Background="{DynamicResource CardLayerBrush}"
+                BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8">
+            <ScrollViewer VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Auto"
+                          Padding="14,10">
+                <TextBlock x:Name="StackTraceText"
+                           FontFamily="Consolas" FontSize="12" LineHeight="18"
+                           Foreground="{DynamicResource TextPrimaryBrush}"
+                           TextWrapping="NoWrap"/>
+            </ScrollViewer>
+        </Border>
+
+        <!-- Recent activity -->
+        <TextBlock Grid.Row="5" Text="Recent activity"
+                   Style="{DynamicResource HeadingSmall}" Margin="0,16,0,8"/>
+        <Border Grid.Row="6" Background="{DynamicResource CardLayerBrush}"
+                BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="14,10">
+                <TextBlock x:Name="LogText"
+                           FontFamily="Consolas" FontSize="12" LineHeight="18"
+                           Foreground="{DynamicResource TextSecondaryBrush}"
+                           TextWrapping="Wrap"/>
+            </ScrollViewer>
+        </Border>
+
+        <!-- Where the report was saved ("Open logs folder" opens it) -->
+        <DockPanel Grid.Row="8">
+            <TextBlock DockPanel.Dock="Left" Text="Saved to"
+                       Style="{DynamicResource CaptionText}"
+                       Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,6,0"/>
+            <TextBlock x:Name="CrashPathText"
+                       Style="{DynamicResource CaptionText}"
+                       Foreground="{DynamicResource TextPrimaryBrush}"
+                       TextTrimming="CharacterEllipsis"/>
+        </DockPanel>
+
+        <!-- Buttons: one accent button, the rest standard, Close last (Windows dialog order) -->
+        <Grid Grid.Row="10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+
+            <Button x:Name="DiscordButton" Grid.Column="0" Content="Join Discord"
+                    Style="{DynamicResource GhostButton}" Padding="16,9"
+                    HorizontalAlignment="Left"
+                    ToolTip="Opens the Systema Discord, where you can paste the report to get help."
+                    Click="Discord_Click"/>
+
+            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                <Button x:Name="CopyButton" Content="Copy report"
+                        Style="{DynamicResource PrimaryButton}" Padding="18,9" Margin="0,0,8,0"
+                        ToolTip="Copies the whole report, ready to paste in our Discord."
+                        Click="CopyReport_Click"/>
+                <Button x:Name="OpenFolderButton" Content="Open logs folder"
+                        Style="{DynamicResource GhostButton}" Padding="16,9" Margin="0,0,8,0"
+                        Click="OpenLogsFolder_Click"/>
+                <Button x:Name="CloseButton" Content="Close Systema"
+                        Style="{DynamicResource GhostButton}" Padding="18,9"
+                        IsCancel="True"
+                        Click="Close_Click"/>
+            </StackPanel>
+        </Grid>
+    </Grid>
 </Window>

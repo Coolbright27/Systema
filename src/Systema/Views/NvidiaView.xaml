@@ -67,7 +67,7 @@
                                VerticalAlignment="Center" Margin="0,0,10,0"/>
                     <TextBlock TextWrapping="Wrap" Style="{StaticResource CaptionText}" VerticalAlignment="Center"
                                Foreground="{DynamicResource TextPrimaryBrush}"
-                               Text="NVIDIA power changes take effect after you restart your PC."/>
+                               Text="Restart your PC to finish applying the GPU power management change."/>
                 </StackPanel>
             </Border>
 

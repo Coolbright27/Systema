@@ -1,118 +1,99 @@
 // ════════════════════════════════════════════════════════════════════════════
-// WindowsUpdateTweaksService.cs  ·  Blocks Windows insider/preview builds via GPO
+// WindowsUpdateTweaksService.cs  ·  "Block preview updates", safely and undoably
 // ════════════════════════════════════════════════════════════════════════════
 //
-// Writes Group Policy registry keys under HKLM\SOFTWARE\Policies\Microsoft\
-// Windows\WindowsUpdate to block insider preview builds and optional preview
-// cumulative updates. Provides a matching revert operation to restore defaults.
+// Stops Windows receiving preview updates (the optional monthly previews and early feature
+// rollouts) and Windows Insider builds, using only what Windows itself defines for it
+// (C:\Windows\PolicyDefinitions\WindowsUpdate.admx, Microsoft's Policy CSP):
 //
-// ── SAFETY VERIFICATION (verified against Microsoft Policy CSP docs) ─────────
+//   SetAllowOptionalContent        = 0   "Enable optional updates": Disabled.
+//                                          CSP value 0: "Don't receive optional updates."
+//   ManagePreviewBuildsPolicyValue = 1   "Manage preview builds": Disabled (what the Group Policy
+//                                          editor writes). "Windows Update will not offer you any
+//                                          pre-release updates." Not on a PC in the Insider
+//                                          Program: that would strand it (Core/PreviewBlockRules.cs).
+//   IsContinuousInnovationOptedIn  = 0   "Get the latest updates as soon as they're available" off.
 //
-//   WHAT IS BLOCKED (intent):
-//     • Windows Insider Program builds (Dev / Beta / Release Preview rings)
-//     • Monthly optional "Preview Update" cumulative updates (e.g. KB5083631)
-//     • Controlled Feature Rollouts (CFRs) — gradual optional feature deployments
+// It has broken Windows before. An older version wrote Windows Update for Business deferral and
+// pause policies (DeferQualityUpdates...), and Windows Update failed with 0x80004002. Those are
+// never written. The block before 0.7.393 wrote a bare AllowOptionalContent = 0 (only the
+// policy's drop-down, which Windows doesn't define without its switch, so it never stopped the
+// monthly previews), BranchReadinessLevel = 16 (the deferral family) and ManagePreviewBuilds = 1.
+// Those three go when they're found together (Systema's own); any one alone may be an
+// organization's and is left alone. So are any deferral or pause policies: they're not Systema's.
 //
-//   WHAT IS NOT BLOCKED (verified by Microsoft Policy CSP):
-//     • Mandatory security / quality updates (Patch Tuesday)        — unaffected
-//     • Feature updates (major version upgrades, e.g. 24H2 → 25H2) — unaffected
-//     • Windows Defender virus / malware definition updates          — unaffected
-//     • Microsoft Store app updates                                  — unaffected
-//     • Windows Update service itself (wuauserv)                    — unaffected
+// SAFELY: nothing is written until a restore point from before the change exists. Systema makes
+// one (or uses the one Windows made in the last 24 hours) and keeps note of it
+// (SettingsService.PreviewBlockRestorePoint); the card names it. Systema never deletes restore points.
+// UNDOABLY: each value's original is recorded the first time it's written
+// (SystemStabilityService.RecordOriginalIn, PolicyDefaults) and turning it off puts exactly that
+// back; a value someone changed since is left alone.
 //
-//   KEY VALUE RATIONALE (source: learn.microsoft.com/en-us/windows/client-management
-//                                /mdm/policy-csp-update):
-//     BranchReadinessLevel = 16  → Per Microsoft docs, 16 is the DEFAULT value and
-//                                  the unified stable channel for Windows 10 1903+
-//                                  and all Windows 11 builds. The old "32" (SAC)
-//                                  and "16" (SAC Preview) were merged into 16 in 1903.
-//     AllowOptionalContent = 0   → Per Microsoft docs, 0 is the DEFAULT value.
-//                                  Setting it via policy just enforces the default.
-//                                  It ONLY controls optional CUs and CFRs — not
-//                                  security patches or feature updates.
-//     DeferQualityUpdates = 1    → Activates Windows Update for Business (WUfB) quality
-//     DeferQualityUpdatesPeriodInDays = 0
-//                                  update management. AllowOptionalContent = 0 requires
-//                                  WUfB to be active to be enforced by the WU client on
-//                                  Windows 11 22H2+ builds — without this, the WU client
-//                                  ignores AllowOptionalContent and still surfaces monthly
-//                                  preview CUs (e.g. the 2026 Preview) as optional updates.
-//                                  DeferQualityUpdatesPeriodInDays = 0 means ZERO deferral
-//                                  delay — mandatory security patches still install
-//                                  immediately, exactly as without this policy.
+// While it's on, Windows Update says some settings are managed by your organization: any Windows
+// Update policy makes it say that. The card says so.
 //
 // RELATED FILES
-//   ToolsViewModel.cs  — Windows Update tweak toggle on the Tools tab
+//   Core/PreviewBlockRules.cs   — restore point first, Insider PCs, the old block's leftovers
+//   ToolsViewModel.cs           — the "Block preview updates" card (and its repair)
+//   DashboardViewModel.cs       — Auto Pilot's "Preview updates" item
 // ════════════════════════════════════════════════════════════════════════════
 
 using System.Diagnostics;
+using System.Globalization;
 using Microsoft.Win32;
 using Systema.Core;
+using static Systema.Services.SystemStabilityService;
 
 namespace Systema.Services;
 
-/// <summary>
-/// Manages Windows Update policy tweaks.
-/// Blocks Insider builds and optional monthly Preview CUs while leaving all mandatory
-/// security patches, feature upgrades, and Defender definitions completely unaffected.
-///
-/// Registry keys written under HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate:
-///
-///   ManagePreviewBuilds            = 1   → Enables preview-build management policy.
-///   ManagePreviewBuildsPolicyValue = 0   → 0 = block all Insider builds; 1 = allow.
-///
-///   BranchReadinessLevel           = 16  → Stable channel. Per Microsoft Policy CSP docs,
-///                                          16 is the DEFAULT value and the correct unified
-///                                          stable channel for Windows 10 1903+ / Windows 11
-///                                          (the old 16/32 SAC split merged into 16 in 1903).
-///                                          Setting this explicitly enforces the default.
-///
-///   AllowOptionalContent           = 0   → Blocks monthly optional "Preview Update" CUs
-///                                          (e.g. "2026-04 Preview Update KB5083631") and
-///                                          Controlled Feature Rollouts (CFRs).
-///                                          Per Microsoft docs, 0 is the DEFAULT; mandatory
-///                                          security patches, feature updates (24H2→25H2),
-///                                          and Defender definitions are NOT affected.
-///
-/// All four keys are written by BlockPreviewUpdatesAsync and removed by AllowPreviewUpdatesAsync.
-/// The parent registry key is deleted on revert only if it becomes completely empty.
-/// </summary>
 public class WindowsUpdateTweaksService
 {
     private static readonly LoggerService Log = LoggerService.Instance;
 
-    private const string WuPolicyKey =
-        @"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
+    private const string WuPolicyKey     = @"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
+    private const string WuUxSettingsKey = @"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings";
 
-    // Direct (non-policy) UX settings path — controls the
-    // "Get the latest updates as soon as they're available" toggle in Windows Update settings.
-    // On Windows 11 22H2+ this opt-in surface delivers monthly preview CUs even when the
-    // policy keys above are set; writing IsContinuousInnovationOptedIn = 0 disables it.
-    private const string WuUxSettingsKey =
-        @"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings";
+    internal const string RestorePointDescription = "Systema: before blocking preview updates";
 
-    // ── Public API ────────────────────────────────────────────────────────────
+    // ── What the block writes: each recorded first, put back exactly ─────────
+
+    internal static readonly TweakValue OptionalUpdatesOff =
+        new(Hive.LocalMachine, WuPolicyKey, "SetAllowOptionalContent", 0, RegistryValueKind.DWord, WindowsDefault: null);
+
+    internal static readonly TweakValue PreviewBuildsOff =
+        new(Hive.LocalMachine, WuPolicyKey, "ManagePreviewBuildsPolicyValue", 1, RegistryValueKind.DWord, WindowsDefault: null)
+        {
+            PreviousValues = new object[] { 0 },   // the old block wrote 0 ("Disable Preview builds")
+        };
+
+    internal static readonly TweakValue LatestUpdatesOff =
+        new(Hive.LocalMachine, WuUxSettingsKey, "IsContinuousInnovationOptedIn", 0, RegistryValueKind.DWord, WindowsDefault: null);
+
+    internal static readonly TweakValue[] AllValues = { OptionalUpdatesOff, PreviewBuildsOff, LatestUpdatesOff };
+
+    /// <summary>What the old block wrote alongside, and only it wrote together.</summary>
+    internal static readonly (string Name, int Value)[] OldBlockValues =
+    {
+        ("ManagePreviewBuilds", 1), ("BranchReadinessLevel", 16), ("AllowOptionalContent", 0),
+    };
+
+    /// <summary>Why the last try didn't block (no restore point), for Home's line; null otherwise.</summary>
+    public static string? WhyNotBlocked { get; private set; }
+
+    private readonly RestorePointService _restore = new();
+
+    // ── Reading ──────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Returns true when the preview-build block is fully applied — meaning all
-    /// four GPO values are set AND the UX opt-in is off. Anything less and the
-    /// auto-heal in ToolsViewModel will silently re-apply.
+    /// True when the block is in effect: optional updates off, "Get the latest updates" off, and
+    /// preview builds off (unless this PC is in the Insider Program, where they're left to it).
     /// </summary>
     public bool IsPreviewUpdatesBlocked()
     {
         try
         {
-            using var key = Registry.LocalMachine.OpenSubKey(WuPolicyKey);
-            if (key == null) return false;
-            bool gpoOk = EvaluateBlockState(
-                key.GetValue("ManagePreviewBuilds"),
-                key.GetValue("ManagePreviewBuildsPolicyValue"),
-                key.GetValue("BranchReadinessLevel"),
-                key.GetValue("AllowOptionalContent"));
-            if (!gpoOk) return false;
-
-            using var uxKey = Registry.LocalMachine.OpenSubKey(WuUxSettingsKey);
-            return uxKey?.GetValue("IsContinuousInnovationOptedIn") is int v && v == 0;
+            bool builds = PreviewBlockRules.DecidePreviewBuilds(new PreviewBuildsFacts(IsInsiderEnrolled())).Block;
+            return Holds(OptionalUpdatesOff) && Holds(LatestUpdatesOff) && (!builds || Holds(PreviewBuildsOff));
         }
         catch (Exception ex)
         {
@@ -121,189 +102,161 @@ public class WindowsUpdateTweaksService
         }
     }
 
-    /// <summary>
-    /// Pure evaluation of the four registry values that make up the preview block.
-    /// Exposed as internal so unit tests can verify the logic without touching the registry.
-    /// </summary>
-    internal static bool EvaluateBlockState(object? manage, object? policyVal, object? branch, object? optional)
-        => manage   is int m && m == 1  &&
-           policyVal is int v && v == 0  &&
-           branch   is int b && b == 16 &&
-           optional is int o && o == 0;
+    private static bool Holds(TweakValue v) => SameValue(ReadLive(v), v.Value);
 
     /// <summary>
-    /// Blocks Windows preview / insider builds from showing in Windows Update.
-    /// Normal cumulative, security, and feature updates for the current stable
-    /// release are completely unaffected.
+    /// True when this PC is in the Windows Insider Program, or Windows won't say (then preview
+    /// builds are left alone, the safe direction). Read on the dev PC: not enrolled shows
+    /// UI\Selection UIBranch "Not configured" and no Applicability BranchName.
+    /// </summary>
+    internal static bool IsInsiderEnrolled()
+    {
+        try
+        {
+            using (var a = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\WindowsSelfHost\Applicability"))
+            {
+                if (a?.GetValue("BranchName") is string branch && branch.Trim().Length > 0) return true;
+                if (a?.GetValue("EnablePreviewBuilds") is int enabled && enabled != 0) return true;
+            }
+            using var s = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\WindowsSelfHost\UI\Selection");
+            return s?.GetValue("UIBranch") is string ui && ui.Trim().Length > 0
+                && !ui.Trim().Equals("Not configured", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return true; }
+    }
+
+    private static bool OldBlockThere()
+    {
+        try
+        {
+            using var key = Registry.LocalMachine.OpenSubKey(WuPolicyKey);
+            return key != null && OldBlockValues.All(o => key.GetValue(o.Name) is int v && v == o.Value);
+        }
+        catch { return false; }
+    }
+
+    private static bool SavedChoice()
+    {
+        try { return new SettingsService().BlockPreviewUpdatesEnabled; }
+        catch { return false; }
+    }
+
+    // ── The restore point Systema keeps ──────────────────────────────────────
+
+    /// <summary>The restore point kept from before the block, or null.</summary>
+    internal static RestorePointStamp? KeptRestorePoint() => ParseKept(SafeRead(() => new SettingsService().PreviewBlockRestorePoint));
+
+    /// <summary>"sequence|creation time (ISO)", as SettingsService.PreviewBlockRestorePoint holds it. Pure.</summary>
+    internal static RestorePointStamp? ParseKept(string? saved)
+    {
+        var parts = (saved ?? "").Split('|');
+        return parts.Length == 2
+            && int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int seq)
+            && DateTime.TryParse(parts[1], CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var at)
+            ? new RestorePointStamp(seq, at) : null;
+    }
+
+    internal static string FormatKept(RestorePointStamp p) =>
+        $"{p.Sequence}|{p.CreatedAt.ToString("o", CultureInfo.InvariantCulture)}";
+
+    /// <summary>The card's line naming the kept restore point, or "" when there isn't one.</summary>
+    public static string KeptRestorePointText() =>
+        KeptRestorePoint() is { } p
+            ? $"Restore point kept from before this change: {p.CreatedAt:d} at {p.CreatedAt:t}. System Restore can take Windows back to it."
+            : string.Empty;
+
+    private static string SafeRead(Func<string> read)
+    {
+        try { return read(); }
+        catch { return string.Empty; }
+    }
+
+    // ── Blocking ─────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Blocks preview updates (see the file header): a restore point first, then the documented
+    /// values, each recorded before it's written, then Windows is asked to refresh. Read back.
     /// </summary>
     public async Task<TweakResult> BlockPreviewUpdatesAsync()
     {
-        return await Task.Run(() =>
-        {
-            try
-            {
-                Log.Info("WUTweaks", "Applying full preview update + Insider Program block");
-
-                // ────────────────────────────────────────────────────────────────
-                // Real block. Earlier v0.7.9 builds tried to do this UX-only after
-                // we wrongly blamed these GPO writes for the WU 0x80004002 crashes.
-                // Root cause turned out to be the Privacy & Background Services
-                // toggle disabling DPS / WdiServiceHost / DoSvc / WpcMonSvc, which
-                // are all now in _noRecommendedTag and never get touched. With
-                // that fixed, these classic preview-block keys are safe to write
-                // again. They are the same keys community tools like ShutUp10
-                // and O&O have used on consumer Pro for years.
-                //
-                // What each value does:
-                //
-                //   ManagePreviewBuilds            = 1   Enable preview-build management.
-                //   ManagePreviewBuildsPolicyValue = 0   0 = block all Insider rings
-                //                                          AND force-off any active ring.
-                //   BranchReadinessLevel           = 16  Lock to General Availability
-                //                                          (stable) channel. Without this,
-                //                                          machines already on a preview
-                //                                          ring keep getting preview builds.
-                //   AllowOptionalContent           = 0   Block monthly "Preview" cumulative
-                //                                          updates (e.g. KB5083631).
-                //   IsContinuousInnovationOptedIn  = 0   Disable the "Get the latest
-                //                                          updates as soon as they're
-                //                                          available" Settings switch.
-                //
-                // What this DOES NOT touch (intentionally — these are the real
-                // WUfB activators that DO break WU on non-MDM Pro):
-                //
-                //   DeferQualityUpdates / DeferQualityUpdatesPeriodInDays
-                //   DeferFeatureUpdates / DeferFeatureUpdatesPeriodInDays
-                //   Pause* values
-                //
-                // Result: Insider Program blocked, monthly preview CUs blocked,
-                // optional preview offers hidden. Security / quality / feature
-                // updates and Defender definitions continue to install normally.
-                // ────────────────────────────────────────────────────────────────
-
-                using (var key = Registry.LocalMachine.CreateSubKey(WuPolicyKey, writable: true))
-                {
-                    if (key == null)
-                    {
-                        Log.Error("WUTweaks", "Failed to open/create WindowsUpdate policy key — access denied?");
-                        return TweakResult.Fail("Could not open the Windows Update policy registry key. " +
-                                               "Make sure Systema is running as Administrator.");
-                    }
-
-                    key.SetValue("ManagePreviewBuilds",            1,  RegistryValueKind.DWord);
-                    key.SetValue("ManagePreviewBuildsPolicyValue", 0,  RegistryValueKind.DWord);
-                    key.SetValue("BranchReadinessLevel",           16, RegistryValueKind.DWord);
-                    key.SetValue("AllowOptionalContent",           0,  RegistryValueKind.DWord);
-
-                    // Defensive: actively REMOVE the WUfB-activating defer / pause
-                    // values if a prior Systema build (or anything else) left them
-                    // behind. Those are the keys that put WU into managed mode and
-                    // returned E_NOINTERFACE.
-                    key.DeleteValue("DeferQualityUpdates",             throwOnMissingValue: false);
-                    key.DeleteValue("DeferQualityUpdatesPeriodInDays", throwOnMissingValue: false);
-                    key.DeleteValue("DeferFeatureUpdates",             throwOnMissingValue: false);
-                    key.DeleteValue("DeferFeatureUpdatesPeriodInDays", throwOnMissingValue: false);
-                    key.DeleteValue("PauseQualityUpdates",             throwOnMissingValue: false);
-                    key.DeleteValue("PauseQualityUpdatesStartTime",    throwOnMissingValue: false);
-                    key.DeleteValue("PauseFeatureUpdates",             throwOnMissingValue: false);
-                    key.DeleteValue("PauseFeatureUpdatesStartTime",    throwOnMissingValue: false);
-                }
-
-                // Block the Win11 22H2+ "Get the latest updates as soon as they're
-                // available" UX opt-in. Separate surface from the policy keys above.
-                try
-                {
-                    using var uxKey = Registry.LocalMachine.CreateSubKey(WuUxSettingsKey, writable: true);
-                    uxKey?.SetValue("IsContinuousInnovationOptedIn", 0, RegistryValueKind.DWord);
-                }
-                catch (Exception ex)
-                {
-                    Log.Warn("WUTweaks", $"Could not write IsContinuousInnovationOptedIn (non-fatal): {ex.Message}");
-                }
-
-                // Refresh GP + kick a WU scan so the WU UI drops any offered
-                // preview update promptly instead of waiting hours for the next
-                // scheduled scan.
-                RunGpUpdateAndScan();
-
-                Log.Info("WUTweaks", "Preview block applied — Insider builds blocked, AllowOptionalContent=0, IsContinuousInnovationOptedIn=0");
-                return TweakResult.Ok(
-                    "Preview updates and Windows Insider Program blocked. Regular security, " +
-                    "quality, and feature updates continue to install normally.");
-            }
-            catch (Exception ex)
-            {
-                Log.Error("WUTweaks", "Failed to apply preview update block", ex);
-                return TweakResult.FromException(ex);
-            }
-        });
-    }
-
-    /// <summary>
-    /// Deletes every Windows-Update-for-Business activation value Systema (or an
-    /// earlier Systema build) may have left under
-    /// HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate, and removes the
-    /// parent key if it ends up empty.
-    ///
-    /// Called from BlockPreviewUpdatesAsync, AllowPreviewUpdatesAsync, and the
-    /// app-startup heal path so a user who damaged their machine on an older
-    /// Systema build recovers Windows Update access automatically.
-    /// </summary>
-    public static void ScrubLegacyWufbPolicyKeys()
-    {
-        // Every value here is a WUfB-activating policy per Microsoft's Policy CSP.
-        // The presence of ANY of them — even with values that "look harmless" —
-        // is enough to put the WU client into managed mode and cause E_NOINTERFACE
-        // on a non-MDM consumer Pro install.
-        string[] valuesToDelete =
-        {
-            "ManagePreviewBuilds",
-            "ManagePreviewBuildsPolicyValue",
-            "BranchReadinessLevel",
-            "AllowOptionalContent",
-            "DeferQualityUpdates",
-            "DeferQualityUpdatesPeriodInDays",
-            "DeferFeatureUpdates",
-            "DeferFeatureUpdatesPeriodInDays",
-            "PauseQualityUpdates",
-            "PauseQualityUpdatesStartTime",
-            "PauseFeatureUpdates",
-            "PauseFeatureUpdatesStartTime",
-        };
-
-        bool emptyAfter = false;
         try
         {
-            using (var key = Registry.LocalMachine.OpenSubKey(WuPolicyKey, writable: true))
-            {
-                if (key == null) return; // nothing to clean
-                foreach (var v in valuesToDelete)
-                {
-                    try { key.DeleteValue(v, throwOnMissingValue: false); }
-                    catch (Exception ex) { Log.Warn("WUTweaks", $"Scrub: delete {v} failed: {ex.Message}"); }
-                }
-                emptyAfter = key.ValueCount == 0 && key.SubKeyCount == 0;
-            }
+            // 1. A restore point from before the change (Core/PreviewBlockRules.cs).
+            var kept      = KeptRestorePoint();
+            bool keptThere = kept is { } k && (await _restore.GetRestorePointsAsync()).Any(p => p.SequenceNumber == k.Sequence);
+            RestorePointService.Made? made = keptThere ? null : await _restore.CreateForChangeAsync(RestorePointDescription);
+            var point = PreviewBlockRules.DecideRestorePoint(new PreviewRestorePointFacts(keptThere, made?.Outcome));
 
-            // Empty policy keys still count as "managed" on some Windows builds.
-            // Drop the parent key entirely if nothing else lives under it.
-            if (emptyAfter)
+            if (point.Action == PreviewRestorePointAction.DontBlock)
             {
-                try { Registry.LocalMachine.DeleteSubKey(WuPolicyKey, throwOnMissingSubKey: false); }
-                catch (Exception ex) { Log.Warn("WUTweaks", $"Scrub: delete empty parent failed: {ex.Message}"); }
+                WhyNotBlocked = "Needs a restore point first: turn on System Protection for your system drive";
+                Log.Warn("WUTweaks", $"Preview updates not blocked ({point.Rule}): {made?.Result.Message}");
+                return TweakResult.Fail(
+                    "Systema won't change Windows Update without a restore point to go back to, and Windows couldn't make one. " +
+                    "Turn on System Protection for your system drive (the restore point manager has a button for it), then try again." +
+                    (made?.Result.Message is { Length: > 0 } said ? $" Windows said: {said}" : ""));
             }
+            if (point.Action != PreviewRestorePointAction.UseKept && made?.Point is { } newPoint)
+                new SettingsService().PreviewBlockRestorePoint = FormatKept(newPoint);
+            WhyNotBlocked = null;
+            Log.Info("WUTweaks", $"Preview updates: restore point ready ({point.Rule})");
+
+            // 2. The values, recorded first.
+            return await Task.Run(WriteBlock);
         }
         catch (Exception ex)
         {
-            Log.Warn("WUTweaks", $"ScrubLegacyWufbPolicyKeys failed (non-fatal): {ex.Message}");
+            Log.Error("WUTweaks", "Failed to apply preview update block", ex);
+            return TweakResult.FromException(ex);
         }
     }
 
+    private TweakResult WriteBlock()
+    {
+        bool oldBlock = OldBlockThere();
+        var  builds   = PreviewBlockRules.DecidePreviewBuilds(new PreviewBuildsFacts(IsInsiderEnrolled()));
+
+        // A value already at Systema's setting is the old block's own when it's still there, or the
+        // block was already on (Core/FeatureOriginalsRules.cs): recorded as unknown, so turning it
+        // off removes it, as every version did.
+        var  known     = FeatureOriginals(PolicyOriginalsKey, AllValues, wasOn: SavedChoice() || oldBlock);
+        bool upgrading = known.State == FeatureOriginalsState.OlderVersionSetIt;
+
+        foreach (var v in builds.Block ? AllValues : new[] { OptionalUpdatesOff, LatestUpdatesOff })
+        {
+            RecordOriginalIn(PolicyOriginalsKey, v, upgrading);
+            WriteValue(v, v.Value, v.Kind);
+        }
+
+        var old = PreviewBlockRules.DecideOldBlock(new OldPreviewBlockFacts(oldBlock));
+        if (old.Remove) RemoveOldBlock();
+
+        RunGpUpdateAndScan();
+
+        bool held = IsPreviewUpdatesBlocked();
+        Log.Info("WUTweaks", $"Preview block {(held ? "applied" : "NOT holding")}: optional updates off, latest-updates switch off, " +
+                             $"preview builds {(builds.Block ? "off" : "left alone")} ({builds.Rule}); old block: {old.Rule}");
+        if (!held)
+            return TweakResult.Fail("Windows didn't keep the preview update block. Something else may be managing Windows Update on this PC.");
+        return TweakResult.Ok(builds.Block
+            ? "Preview updates and Windows Insider builds are blocked. Security, quality and feature updates still install as normal."
+            : "Preview updates are blocked. This PC is in the Windows Insider Program, so its preview builds are left as you chose.");
+    }
+
+    private static void RemoveOldBlock()
+    {
+        using var key = Registry.LocalMachine.OpenSubKey(WuPolicyKey, writable: true);
+        if (key == null) return;
+        foreach (var (name, _) in OldBlockValues) key.DeleteValue(name, throwOnMissingValue: false);
+        Log.Info("WUTweaks", "Removed the old block's BranchReadinessLevel, ManagePreviewBuilds and AllowOptionalContent");
+    }
+
+    // ── Putting it back ──────────────────────────────────────────────────────
+
     /// <summary>
-    /// Removes the preview build block, restoring default Windows Update behaviour.
-    /// Deletes the individual values AND the WindowsUpdate policy key itself if empty,
-    /// because Group Policy still reads an empty key as "managed" on some Windows builds.
-    /// Also runs <c>gpupdate /force</c> so the policy change takes effect immediately.
+    /// Turns the block off: each value goes back to what it was before Systema (or is removed if it
+    /// wasn't there); a value changed since is left alone; the old block's leftovers go. Nothing
+    /// that isn't Systema's is touched. The restore point stays, and so does Systema's note of it.
     /// </summary>
     public async Task<TweakResult> AllowPreviewUpdatesAsync()
     {
@@ -311,48 +264,25 @@ public class WindowsUpdateTweaksService
         {
             try
             {
-                Log.Info("WUTweaks", "Removing preview update block (UX value + any legacy WUfB keys)");
-
-                // Defensive: clear DisableWindowsUpdateAccess if it was left set
-                // to 1 by any prior code path. Systema never writes it, but
-                // strip it just in case so users get their WU access back.
-                try
+                bool oldBlock = OldBlockThere();
+                var  known    = FeatureOriginals(PolicyOriginalsKey, AllValues, wasOn: SavedChoice() || oldBlock);
+                if (known.State == FeatureOriginalsState.NeverChanged)
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(WuPolicyKey, writable: true);
-                    if (key?.GetValue("DisableWindowsUpdateAccess") is int d && d == 1)
-                    {
-                        key.DeleteValue("DisableWindowsUpdateAccess", throwOnMissingValue: false);
-                        Log.Warn("WUTweaks", "Found DisableWindowsUpdateAccess=1 — cleared to restore update access");
-                    }
+                    // Uninstall runs this for everyone: where Systema never blocked, nothing is touched.
+                    Log.Info("WUTweaks", $"Preview updates: nothing of Systema's to put back ({known.Rule})");
+                    return TweakResult.Ok("Windows Update is as it was: Systema hadn't changed it.");
                 }
-                catch (Exception ex) { Log.Warn("WUTweaks", $"DisableWindowsUpdateAccess check failed (non-fatal): {ex.Message}"); }
 
-                // Strip every WUfB-activating policy value (and the parent key if
-                // it ends up empty). Shared helper used by the BLOCK path too,
-                // and by the app-startup auto-heal, so the two paths can never
-                // drift out of sync.
-                ScrubLegacyWufbPolicyKeys();
-
-                // Remove the one value the BLOCK path writes (the UX opt-in).
-                try
-                {
-                    using var uxKey = Registry.LocalMachine.OpenSubKey(WuUxSettingsKey, writable: true);
-                    if (uxKey != null)
-                    {
-                        uxKey.DeleteValue("IsContinuousInnovationOptedIn", throwOnMissingValue: false);
-                        Log.Info("WUTweaks", "IsContinuousInnovationOptedIn removed from UX settings");
-                    }
-                }
-                catch (Exception ex) { Log.Warn("WUTweaks", $"Could not remove IsContinuousInnovationOptedIn (non-fatal): {ex.Message}"); }
-
-                // Force a Group Policy refresh and trigger a WU scan so the preview update
-                // offer disappears from the Windows Update UI promptly (without this it can
-                // linger for hours until the next scheduled WU scan).
+                var outcomes = AllValues.Select(v => RestoreValueIn(PolicyOriginalsKey, v)).ToList();
+                var old = PreviewBlockRules.DecideOldBlock(new OldPreviewBlockFacts(oldBlock));
+                if (old.Remove) RemoveOldBlock();
+                DeletePolicyKeyIfEmpty();
                 RunGpUpdateAndScan();
 
-                Log.Info("WUTweaks", "Preview update block removed — policy key cleaned, gpupdate forced, WU scan triggered");
+                Log.Info("WUTweaks", "Preview block removed: " +
+                    string.Join(", ", outcomes.GroupBy(o => o).Select(g => $"{g.Count()} {Describe(g.Key)}")) + $"; old block: {old.Rule}");
                 return TweakResult.Ok(
-                    "Preview update block removed. Windows Update behaviour restored to system default.");
+                    "Preview updates are back to how they were before Systema blocked them. The restore point from before is still there if you need it.");
             }
             catch (Exception ex)
             {
@@ -360,6 +290,22 @@ public class WindowsUpdateTweaksService
                 return TweakResult.FromException(ex);
             }
         });
+    }
+
+    /// <summary>An empty Windows Update policy key still reads as "managed" on some Windows builds.</summary>
+    private static void DeletePolicyKeyIfEmpty()
+    {
+        try
+        {
+            bool empty;
+            using (var key = Registry.LocalMachine.OpenSubKey(WuPolicyKey))
+            {
+                if (key == null) return;
+                empty = key.ValueCount == 0 && key.SubKeyCount == 0;
+            }
+            if (empty) Registry.LocalMachine.DeleteSubKey(WuPolicyKey, throwOnMissingSubKey: false);
+        }
+        catch (Exception ex) { Log.Warn("WUTweaks", $"Removing the empty Windows Update policy key failed: {ex.Message}"); }
     }
 
     /// <summary>
@@ -373,12 +319,6 @@ public class WindowsUpdateTweaksService
     /// </summary>
     private static void RunGpUpdateAndScan()
     {
-        // 1. Refresh Group Policy in the background — fire-and-forget.
-        //    The registry writes above take effect immediately for the WU client;
-        //    gpupdate just ensures the WU UI refreshes promptly rather than waiting
-        //    for the next scheduled GP refresh cycle (typically 90 minutes).
-        //    We do NOT wait for exit — gpupdate can take 5-30s and blocking here
-        //    would freeze the UI for the entire duration.
         try
         {
             Process.Start(new ProcessStartInfo
@@ -391,8 +331,6 @@ public class WindowsUpdateTweaksService
         }
         catch { /* best-effort */ }
 
-        // 2. Trigger a Windows Update scan so the WU UI drops the preview offer promptly.
-        //    Fire-and-forget — do NOT wait for the scan to complete.
         try
         {
             Process.Start(new ProcessStartInfo

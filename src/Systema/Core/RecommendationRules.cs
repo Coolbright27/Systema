@@ -18,12 +18,16 @@
 // ════════════════════════════════════════════════════════════════════════════
 
 using System.ComponentModel;
+using System.Text.RegularExpressions;
 using Systema.Services;
 
 namespace Systema.Core;
 
-/// <summary>The facts about this PC that decide what's recommended. RamMb is installed RAM.</summary>
-public sealed record PcProfile(bool IsLaptop, long RamMb, bool HasNvidiaGpu, bool HasIntelIgpu, bool IsHybridCpu)
+/// <summary>The facts about this PC that decide what's recommended. RamMb is installed RAM.
+/// HasFrameGenerationGpu: an NVIDIA card with DLSS Frame Generation (see
+/// <see cref="RecommendationRules.HasFrameGeneration"/>).</summary>
+public sealed record PcProfile(bool IsLaptop, long RamMb, bool HasNvidiaGpu, bool HasIntelIgpu, bool IsHybridCpu,
+                               bool HasFrameGenerationGpu = false)
 {
     /// <summary>
     /// Reads the profile. Cheap (a power-status call, a memory call and two registry scans), but
@@ -31,7 +35,7 @@ public sealed record PcProfile(bool IsLaptop, long RamMb, bool HasNvidiaGpu, boo
     /// </summary>
     public static PcProfile Detect()
     {
-        bool laptop = false, nvidia = false, intel = false, hybrid = false;
+        bool laptop = false, nvidia = false, intel = false, hybrid = false, frameGen = false;
         long ram = 0;
         try { laptop = new PowerPlanService().HasBattery(); } catch { }
         try
@@ -42,10 +46,16 @@ public sealed record PcProfile(bool IsLaptop, long RamMb, bool HasNvidiaGpu, boo
             ram = gb > 0 ? (long)Math.Round(gb * 1024) : new MemoryService().GetRamStats().totalMb;
         }
         catch { }
-        try { nvidia = new NvidiaGpuService().DetectNvidiaAdapters().Count > 0; } catch { }
+        try
+        {
+            var adapters = new NvidiaGpuService().DetectNvidiaAdapters();
+            nvidia   = adapters.Count > 0;
+            frameGen = adapters.Any(a => RecommendationRules.HasFrameGeneration(a.DriverDesc));
+        }
+        catch { }
         try { intel = new IntelGpuService().DetectIntelAdapters().Count > 0; } catch { }
         try { hybrid = CoreParkingService.IsHybridCpu(); } catch { }
-        return new PcProfile(laptop, ram, nvidia, intel, hybrid);
+        return new PcProfile(laptop, ram, nvidia, intel, hybrid, frameGen);
     }
 }
 
@@ -70,6 +80,24 @@ public static class RecommendationRules
     /// <summary>Disable Multi-Plane Overlay (Auto Pilot). Never with NVIDIA graphics, which need
     /// MPO for VSync and Independent Flip.</summary>
     public static bool WantsMpoDisabled(PcProfile pc) => !pc.HasNvidiaGpu;
+
+    /// <summary>
+    /// Hardware-accelerated GPU scheduling ON. DLSS Frame Generation needs it, so on a card that
+    /// has Frame Generation, turning it off greys Frame Generation out in games. Everywhere else
+    /// Home suggests it off (a simpler graphics path).
+    /// </summary>
+    public static bool WantsHagsOn(PcProfile pc) => pc.HasFrameGenerationGpu;
+
+    /// <summary>
+    /// True for an NVIDIA card with DLSS Frame Generation: GeForce RTX 40 and 50 series (desktop
+    /// and laptop), and the RTX Ada and Blackwell workstation cards. Quadro RTX 4000/5000 are
+    /// older (Turing) and don't have it.
+    /// </summary>
+    public static bool HasFrameGeneration(string? gpuName) =>
+        !string.IsNullOrEmpty(gpuName) &&
+        (Regex.IsMatch(gpuName, @"GeForce\s+RTX\s*(40|50)\d0", RegexOptions.IgnoreCase)
+         || gpuName.Contains("Ada Generation", StringComparison.OrdinalIgnoreCase)
+         || gpuName.Contains("Blackwell", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Cap FPS to the monitor's refresh rate (Home suggestion). NVIDIA laptops only.</summary>
     public static bool WantsFpsCap(PcProfile pc) => pc.IsLaptop && pc.HasNvidiaGpu;
@@ -105,7 +133,9 @@ public static class RecommendationRules
         ["DisableMpo"] = pc => WantsMpoDisabled(pc)
             ? Rec(AutoPilot.Replace("every PC", "PCs without NVIDIA graphics") + " Steadier frame timing.")
             : RecValue("Off", "This PC has NVIDIA graphics, which need Multi-Plane Overlay for VSync and Independent Flip."),
-        ["Hags"]                  = _ => RecValue("Off", SimplerGraphics),
+        ["Hags"]                  = pc => WantsHagsOn(pc)
+            ? RecValue("On", "DLSS Frame Generation on this NVIDIA card needs it. With it off, Frame Generation is greyed out in games.")
+            : RecValue("Off", SimplerGraphics),
         ["WindowedOptimizations"] = _ => RecValue("Off", SimplerGraphics),
         ["GameDvrOff"]            = _ => Rec("Stops Game Bar recording in the background, which costs frames."),
         ["PriorityGraphics"]      = _ => Rec(AutoPilot),
@@ -118,15 +148,16 @@ public static class RecommendationRules
         ["LaunchBoost"]          = _ => Rec(AutoPilot + " Apps open faster."),
         ["ForegroundBoost"]      = _ => Rec(AutoPilot),
         ["MaxResponsiveness"]    = _ => Rec(AutoPilot),
-        ["InstantAppFocus"]      = _ => Rec(EngineTweak),
+        // "InstantAppFocus" and "InputHookTimeout" were retired in 0.7.393 (they did nothing on Windows 11).
         ["InstantStartupApps"]   = _ => Rec(EngineTweak),
         ["NetworkThrottlingOff"] = _ => Rec(EngineTweak),
         ["FastAppClose"]         = _ => Rec(EngineTweak),
         ["FasterShutdown"]       = _ => Rec(EngineTweak),
-        ["InputHookTimeout"]     = _ => Rec(EngineTweak),
         ["ServiceShutdownFast"]  = _ => Rec(EngineTweak),
         ["FastStartupOff"]       = _ => Rec(EngineTweak),
-        ["BackgroundAppsOff"]    = _ => Rec(EngineTweak),
+        // Not recommended on any PC (Core/BackgroundAppsRules.cs): it stops Phone Link, Mail and
+        // other Store apps getting notifications while they're closed. A choice, not a default.
+        ["BackgroundAppsOff"]    = _ => Advice.None,
         ["KeepKernelInRam"]      = pc => WantsKernelInRam(pc)
             ? Rec($"This PC has {Math.Round(pc.RamMb / 1024.0)} GB of RAM, enough to keep the kernel in memory.")
             : Advice.None,
