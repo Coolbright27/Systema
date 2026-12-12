@@ -137,7 +137,8 @@ public static class UninstallCleanupService
         TryStep("Re-enable NTFS last-access timestamps", () =>
             new SystemStabilityService().EnableNtfsLastAccessAsync().GetAwaiter().GetResult());
 
-        // 7. Windows Update — remove ManagePreviewBuilds / BranchReadinessLevel policy
+        // 7. Windows Update: "Block preview updates" off. Its values go back to what they were, and
+        //    the preview updates it hid are shown again (only those; one hidden by anyone else stays).
         TryStep("Remove Windows Update preview build block", () =>
             new WindowsUpdateTweaksService().AllowPreviewUpdatesAsync().GetAwaiter().GetResult());
 

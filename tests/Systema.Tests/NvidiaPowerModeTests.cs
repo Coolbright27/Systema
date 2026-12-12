@@ -154,7 +154,7 @@ public class NvidiaPowerModeTests
 
         // The driver holds one global value, so this swap IS the feature.
         Assert.Contains("SystemEvents.PowerModeChanged", vm);
-        Assert.Contains("EnforceSavedPowerMode(fromPoll: false)", vm);
+        Assert.Contains("KeepSavedPowerMode(trigger)", vm);
         Assert.Contains("_power.IsOnBattery()", vm);
 
         // And it must be unhooked, or the static event keeps the view-model alive for the life of
@@ -178,7 +178,9 @@ public class NvidiaPowerModeTests
     public void AFreshInstallShowsTheDriversRealValue()
     {
         var vm = ViewModel();
-        Assert.Contains("uint live = _nvapi.GetPowerMode(out bool settingPresent);", vm);
+        // The driver's real value, as Systema last read it (NvidiaDriverState), never a value it invented.
+        Assert.Contains("uint live = known?.PowerMode ?? NvapiService.PStateOptimalPower;", vm);
+        Assert.Contains("bool settingPresent = known?.PowerModePresent ?? false;", vm);
         // A choice never made shows what the driver is really on, not a value Systema invented.
         Assert.Contains("PowerModeAc      = savedAc      ?? live;", vm);
         Assert.Contains("PowerModeBattery = savedBattery ?? live;", vm);
@@ -228,31 +230,33 @@ public class NvidiaPowerModeTests
     }
 
     [Fact]
-    public void TheSavedModeIsPutBackAtLaunchOnPlugEventsAndEveryMinute()
+    public void TheSavedModeIsPutBackAtLaunchOnPlugEventsAndOnSettingsChanges_NeverOnATimer()
     {
         var vm = ViewModel();
 
-        // Plug events alone missed driver updates, other apps writing the mode, and the mode left
-        // behind by the last session, so the saved choice is also checked soon after launch and
-        // then every minute.
-        Assert.Contains("TimeSpan.FromSeconds(15), TimeSpan.FromMinutes(1)", vm);
-        Assert.Contains("_powerModeWatch?.Dispose();", vm);
+        // 0.7.369 to 0.7.404 checked every minute, which asked the driver all day and kept a laptop's
+        // NVIDIA GPU awake (the user, 2026-12-10: "i closed it as a test and it slept"). Now: once
+        // after launch, on plug/unplug, and when someone else changes NVIDIA's settings. No timer.
+        Assert.DoesNotContain("TimeSpan.FromMinutes(1)", vm);
+        Assert.DoesNotContain("System.Threading.Timer", vm);
+        Assert.Contains("KeepSavedPowerMode(PowerModeTrigger.Startup)", vm);
+        Assert.Contains("NvidiaDriverState.WatchSettings(_onNvidiaSettingsChanged);", vm);
+        Assert.Contains("NvidiaDriverState.UnwatchSettings(_onNvidiaSettingsChanged);", vm);
 
-        string enforce = Body(vm, "private void EnforceSavedPowerMode(bool fromPoll)");
+        string keep = Body(vm, "private void KeepSavedPowerMode(PowerModeTrigger trigger)");
 
         // It puts back the SAVED choice, never the dropdown's in-memory value...
-        Assert.Contains("_settings.NvidiaPowerModeBattery : _settings.NvidiaPowerModeAc", enforce);
-        Assert.DoesNotContain("PowerModeBattery : PowerModeAc", enforce);
-        // ...leaves a power source the user never chose alone...
-        Assert.Contains("if (want is null) return;", enforce);
-        // ...does not take a failed read (which reports Optimal power) as proof it's already right...
-        Assert.Contains("if (present && live == want) return;", enforce);
-        // ...and cannot flood the log every minute, whether the driver is fine or broken.
-        Assert.Contains("quiet: true", enforce);
-        Assert.Contains("_enforceSkips = r.Success ? 0 : 4;", enforce);
+        Assert.Contains("_settings.NvidiaPowerModeBattery : _settings.NvidiaPowerModeAc", keep);
+        Assert.DoesNotContain("PowerModeBattery : PowerModeAc", keep);
+        // ...and the power-mode rules decide, reading the driver first only when what's known is out
+        // of date (a source never chosen, a battery-level notification and a known match: no call).
+        Assert.Contains("PowerModeKeepAction.ReadThenDecide", keep);
+        Assert.Contains("if (d.Action != PowerModeKeepAction.PutSavedModeBack) return;", keep);
+        // A failed read reports Optimal power, which must never count as already right.
+        Assert.Contains("KnownMatches: known is { PowerModePresent: true } && known.PowerMode == want", vm);
 
         // A user's change and a check can't interleave and put the old mode back.
-        Assert.Contains("lock (_powerModeLock)", enforce);
+        Assert.Contains("lock (_powerModeLock)", keep);
         Assert.Contains("lock (_powerModeLock)", Body(vm, "partial void OnPowerModeAcChanged(uint value)"));
         Assert.Contains("lock (_powerModeLock)", Body(vm, "partial void OnPowerModeBatteryChanged(uint value)"));
     }
@@ -278,7 +282,7 @@ public class NvidiaPowerModeTests
 
         // ...on desktops with an NVIDIA card only. Holding full clocks on a laptop mostly makes
         // heat and drains the battery.
-        Assert.Contains("if (RecommendationRules.WantsNvidiaMaxPerformanceMode(pc) && _nvapi.IsAvailable())", dash);
+        Assert.Contains("if (RecommendationRules.WantsNvidiaMaxPerformanceMode(pc) && nv is { Available: true })", dash);
         Assert.Contains("WantsNvidiaMaxPerformanceMode(PcProfile pc) => !pc.IsLaptop && pc.HasNvidiaGpu;",
                         Read("src", "Systema", "Core", "RecommendationRules.cs"));
 

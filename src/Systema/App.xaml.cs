@@ -529,6 +529,16 @@ public partial class App : Application
                 catch (Exception ex) { Log.Warn("App", $"Win11 nag reinforcement failed: {ex.Message}"); }
             });
 
+            // ── "Block preview updates" guard ──
+            // Keeps "Get the latest updates as soon as they're available" off the moment anything
+            // turns it on, puts back a missing layer of the block, and hides preview updates waiting
+            // in Windows Update (Services/WindowsUpdateTweaksService.cs). Started unconditionally: it
+            // reads the saved choice live, so it does nothing while the block is off and needs no
+            // restart when it's turned on. Its first check is a few minutes after start, and never
+            // while a game is running.
+            try { wuTweaksService.StartGuard(() => settingsService.BlockPreviewUpdatesEnabled, () => gameboosterService.BoostActive); }
+            catch (Exception ex) { Log.Warn("App", $"Preview block guard failed to start: {ex.Message}"); }
+
             // ── Sleep → Hibernate reinforcement (periodic) ──
             // A Windows Update, a power-plan switch (including Systema's own), or an OEM power tool can
             // wipe the HIBERNATEIDLE timeout, so the setting "stops working" while the app still shows it

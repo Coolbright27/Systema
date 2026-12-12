@@ -989,18 +989,25 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
                                           IsDone = !_graphics.IsHagsEnabled() && !_graphics.IsWindowedOptimizationsEnabled() },
             });
 
+            // What Systema knows about the NVIDIA driver. Asking the driver wakes a laptop's NVIDIA
+            // GPU, and this check runs every 30 s while Home is open, so it only reads the driver when
+            // Core/NvidiaDriverRules.cs (read rules) says something changed. Only on NVIDIA PCs.
+            NvidiaKnown? nv = RecommendationRules.WantsFpsCap(pc) || RecommendationRules.WantsNvidiaMaxPerformanceMode(pc)
+                ? NvidiaDriverState.Get()
+                : null;
+
             // NVIDIA LAPTOPS ONLY: cap FPS to the monitor's refresh rate. On a laptop, every frame
             // rendered above the panel's refresh rate is thrown away before it's ever shown — pure
             // wasted GPU work that costs heat, fan noise, and battery. Desktops don't get this in
             // the feed (they're plugged in), and it's Recommended-only, never in the Apply-all pass.
-            if (RecommendationRules.WantsFpsCap(pc) && _nvapi.IsAvailable())
+            if (RecommendationRules.WantsFpsCap(pc) && nv is { Available: true })
             {
                 int target = NvapiService.GetRefreshRateFpsTarget();   // refresh Hz snapped to a clean cap
                 if (target > 0)
                 {
                     // Already "done" once any effective cap at or below the refresh rate is in place —
                     // the wasted above-refresh frames are gone, so there's nothing left to recommend.
-                    int cap = _nvapi.GetMaxFrameRate();
+                    int cap = nv.FpsCap;
                     extras.Add(new() { Label = "Cap FPS to monitor refresh", IsDone = cap > 0 && cap <= target });
                 }
             }
@@ -1025,10 +1032,10 @@ public partial class DashboardViewModel : ObservableObject, IAutoRefreshable
             // Recommended-only, deliberately NOT in the Apply-all pass — holding full clocks
             // around the clock is a trade the user should opt into, not something Auto-Pilot does
             // to them.
-            if (RecommendationRules.WantsNvidiaMaxPerformanceMode(pc) && _nvapi.IsAvailable())
+            if (RecommendationRules.WantsNvidiaMaxPerformanceMode(pc) && nv is { Available: true })
             {
                 extras.Add(new() { Label = "NVIDIA power mode: maximum performance",
-                                   IsDone = _nvapi.GetPowerMode() == NvapiService.PStateMaxPerf });
+                                   IsDone = nv.PowerMode == NvapiService.PStateMaxPerf });
             }
 
             // INTEL iGPU, DESKTOPS ONLY: recommend the Max Performance Power Policy so the

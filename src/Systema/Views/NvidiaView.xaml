@@ -219,9 +219,12 @@
                                 <Run Text="{Binding IGpuName, Mode=OneWay}" FontWeight="SemiBold"/>
                                 instead of the NVIDIA GPU. Less heat, less power, little to no quality
                                 difference on modern PCs. Games and 3D still use NVIDIA as normal.
+                                It's blocked two ways: apps can't reach NVIDIA's encoder directly, and
+                                Windows' own video encoders, used for screen sharing, calls and recording,
+                                stop offering it too.
                             </TextBlock>
                             <TextBlock Style="{StaticResource CardNoteWarn}" TextWrapping="Wrap"
-                                       Text="Restart encoding apps after changing this. Systema re-enforces your choice after driver updates."/>
+                                       Text="Restart encoding apps after changing this. Systema re-enforces your choice after driver updates, and names any open app that still needs a restart."/>
                             <TextBlock Style="{StaticResource CardNote}">
                                 <Run Text="Currently: "/><Run Text="{Binding NvencDetected, Mode=OneWay}"
                                      Foreground="{DynamicResource AccentGreenBrush}" FontWeight="SemiBold"/>

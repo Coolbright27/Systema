@@ -69,26 +69,40 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
 
         AdapterName = _adapters[0].DriverDesc;
         _reapplyAfterDriverUpdate = _settings.NvidiaGpuReapplyEnabled;
-        LoadFromRegistry();
+        LoadFromRegistry();   // from what Systema already knows: no driver call here
         LoadFpsCap();
         LoadNvenc();
 
+        // Talking to the driver wakes a laptop's NVIDIA GPU, so it's read in the background only
+        // when Core/NvidiaDriverRules.cs (read rules) asks for it: first run, a new driver, or
+        // NVIDIA's settings changed since. Otherwise the page shows what Systema remembers.
+        _ = RefreshFromDriverAsync();
+
         // The driver holds ONE global power mode, so a separate battery choice only exists if we
-        // swap it when the plug goes in or out. PowerModeChanged fires on exactly that.
+        // swap it when the plug goes in or out (Core/NvidiaDriverRules.cs, power-mode rules). No
+        // timer: once after start, on plug/unplug, and when someone else changes NVIDIA's settings.
         if (IsLaptop)
         {
+            _lastOnBattery = _power.IsOnBattery();
             _powerModeChanged = (_, e) =>
             {
-                if (e.Mode == Microsoft.Win32.PowerModes.StatusChange)
-                    _ = Task.Run(() => EnforceSavedPowerMode(fromPoll: false));
+                if (e.Mode != Microsoft.Win32.PowerModes.StatusChange) return;
+                var trigger = PowerTrigger();   // plugged in or unplugged, or only the battery level
+                _ = Task.Run(() => KeepSavedPowerMode(trigger));
             };
             Microsoft.Win32.SystemEvents.PowerModeChanged += _powerModeChanged;
 
-            // Plug events aren't the only way the mode changes: driver updates reset it, other apps
-            // write it, and the last session can leave the other source's mode behind. The first
-            // check waits for NVIDIA to finish starting at sign-in.
-            _powerModeWatch = new System.Threading.Timer(_ => EnforceSavedPowerMode(fromPoll: true),
-                                                         null, TimeSpan.FromSeconds(15), TimeSpan.FromMinutes(1));
+            // Windows reports changes to NVIDIA's settings files: the NVIDIA app, or a driver update.
+            _onNvidiaSettingsChanged = () => KeepSavedPowerMode(PowerModeTrigger.NvidiaSettingsChanged);
+            NvidiaDriverState.WatchSettings(_onNvidiaSettingsChanged);
+
+            // Once, when NVIDIA has finished starting at sign-in: the last session may have left the
+            // other source's mode behind, or a driver update reset it while Systema was closed.
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(15));
+                KeepSavedPowerMode(PowerModeTrigger.Startup);
+            });
         }
     }
 
@@ -100,6 +114,7 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
         IsNvidiaPresent = _adapters.Count > 0;
         if (IsNvidiaPresent) { AdapterName = _adapters[0].DriverDesc; LoadFromRegistry(); }
         LoadFpsCap();
+        _ = RefreshFromDriverAsync(userAsked: true);   // you asked: read the driver once, off the UI thread
         StatusMessage = "Re-read current NVIDIA settings.";
     }
 
@@ -188,9 +203,9 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
     private readonly PowerPlanService _power = new();
     public bool IsLaptop { get; } = new PowerPlanService().HasBattery();
 
-    private System.Threading.Timer? _powerModeWatch;
     private readonly object _powerModeLock = new();
-    private int _enforceSkips;
+    private bool    _lastOnBattery;            // the power source at the last notification
+    private Action? _onNvidiaSettingsChanged;  // registered with NvidiaDriverState.WatchSettings
 
     // Every mode NVIDIA defines, in the app's order. Naming and values confirmed on hardware:
     // 0 is Adaptive (0.7.284 wrongly labelled it "Optimal power"), 2 is the driver default the
@@ -242,14 +257,18 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
     /// </summary>
     private void LoadPowerModes()
     {
-        uint live = _nvapi.GetPowerMode(out bool settingPresent);
+        // What Systema already knows about the driver: no driver call here. RefreshFromDriverAsync
+        // reads it again when Core/NvidiaDriverRules.cs says so, and this runs again with the answer.
+        var known = NvidiaDriverState.Peek().Known;
+        uint live = known?.PowerMode ?? NvapiService.PStateOptimalPower;
+        bool settingPresent = known?.PowerModePresent ?? false;   // a fallback is not evidence of anything
         bool onBattery = IsLaptop && _power.IsOnBattery();
 
         // Pre-Turing cards don't get "NVIDIA driver-controlled" or "Prefer consistent performance"
         // — NVIDIA's own app gates those on Turing and newer (see NvapiService.GetGpuArchitecture
         // for how that was established). Unknown architecture keeps the full list: showing an
         // extra mode is a smaller failure than hiding one the user actually has.
-        uint arch = _nvapi.GetGpuArchitecture();
+        uint arch = known?.Architecture ?? 0;
         bool turingPlus = arch == 0 || arch >= NvapiService.ArchTuring;
 
         var shown = (turingPlus
@@ -265,8 +284,8 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
         // excluded it was silently undone. A default is not evidence of anything.
         if (settingPresent && shown.All(m => m.Value != live))
         {
-            var known = AllPowerModes.FirstOrDefault(m => m.Value == live);
-            shown.Add(known ?? new PowerModeOption(live, $"Mode {live}", "reported by your driver"));
+            var named = AllPowerModes.FirstOrDefault(m => m.Value == live);
+            shown.Add(named ?? new PowerModeOption(live, $"Mode {live}", "reported by your driver"));
             _log.Warn("NvidiaGpuViewModel",
                       $"Driver is on mode {live}, which is not in the list for this GPU " +
                       $"(arch 0x{arch:X}) — adding it so the current state stays visible");
@@ -314,7 +333,7 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
         // show. NVIDIA gates this list themselves and we are mirroring their rule, so a mismatch
         // is a data point about their rule, not a bug we can reason our way to.
         _log.Info("NvidiaGpuViewModel",
-                  $"Power modes — GPU='{AdapterName}' arch=0x{arch:X} driver={_nvapi.GetDriverVersion()} " +
+                  $"Power modes — GPU='{AdapterName}' arch=0x{arch:X} driver={known?.DriverNumber ?? 0} " +
                   $"turingPlus={turingPlus} shown=[{string.Join(", ", shown.Select(m => $"{m.Value}:{m.Label}"))}] " +
                   $"live={live} AC={PowerModeAc} battery={PowerModeBattery} onBattery={onBattery}");
     }
@@ -352,33 +371,57 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
         if (IsLaptop) _settings.NvidiaPowerModeBattery = PowerModeBattery.ToString();
     }
 
+    /// <summary>A power notification: plugged in or unplugged, or only the battery level changed.</summary>
+    private PowerModeTrigger PowerTrigger()
+    {
+        bool now     = _power.IsOnBattery();
+        bool changed = now != _lastOnBattery;
+        _lastOnBattery = now;
+        return changed ? PowerModeTrigger.PowerSourceChanged : PowerModeTrigger.BatteryLevelOnly;
+    }
+
     /// <summary>
-    /// Puts the saved mode for the power source we're on back into the driver when something else
-    /// changed it. The driver holds one global value, so "a different mode on battery" only exists
-    /// because Systema swaps it. A source the user never chose is left alone. Laptops only.
+    /// Puts the saved mode for the power source we're on back into the driver, only when
+    /// Core/NvidiaDriverRules.cs (power-mode rules) says it's needed: never for a battery-level
+    /// notification, never for a source the user never chose, and not when what Systema knows says
+    /// the driver already holds it. The driver holds one global value, so "a different mode on
+    /// battery" only exists because Systema swaps it. Laptops only.
     /// </summary>
-    private void EnforceSavedPowerMode(bool fromPoll)
+    private void KeepSavedPowerMode(PowerModeTrigger trigger)
     {
         if (!IsNvidiaPresent) return;
         lock (_powerModeLock)
         {
-            if (fromPoll && _enforceSkips > 0) { _enforceSkips--; return; }
-
             bool onBattery = _power.IsOnBattery();
             uint? want = SavedMode(onBattery ? _settings.NvidiaPowerModeBattery : _settings.NvidiaPowerModeAc);
-            if (want is null) return;
 
-            // A failed read reports Optimal power, so only a real read proves it's already right.
-            uint live = _nvapi.GetPowerMode(out bool present, quiet: true);
-            if (present && live == want) return;
+            var d = DecideKeep(trigger, want);
+            if (d.Action == PowerModeKeepAction.ReadThenDecide)
+            {
+                // Someone else changed NVIDIA's settings, or a new driver: one read, then decide on
+                // what the driver really holds (a failed read reports Optimal power, never a match).
+                NvidiaDriverState.Get();
+                d = DecideKeep(trigger, want);
+            }
+            if (d.Action != PowerModeKeepAction.PutSavedModeBack) return;
 
-            var r = _nvapi.SetPowerMode(want.Value);
-            _enforceSkips = r.Success ? 0 : 4;   // a broken driver is retried every 5 minutes, not every minute
-            string had = present ? $"pstate {live}" : "no readable pstate";
-            string msg = $"Driver had {had} on {(onBattery ? "battery" : "AC")}, put the saved pstate {want} back: {r.Message}";
+            var r = _nvapi.SetPowerMode(want!.Value);   // one write; remembered by NvidiaDriverState
+            string msg = $"Put the saved pstate {want} back on {(onBattery ? "battery" : "AC")} ({trigger}: {d.Rule}): {r.Message}";
             if (r.Success) _log.Info("NvidiaGpuViewModel", msg);
             else           _log.Warn("NvidiaGpuViewModel", msg);
         }
+    }
+
+    /// <summary>The power-mode rules on what Systema knows, without asking the driver.</summary>
+    private PowerModeKeepDecision DecideKeep(PowerModeTrigger trigger, uint? want)
+    {
+        var (known, current) = NvidiaDriverState.Peek();
+        return NvidiaDriverRules.DecideKeep(new PowerModeKeepFacts(
+            Laptop:       IsLaptop,
+            Trigger:      trigger,
+            HasSavedMode: want is not null,
+            KnownCurrent: current,
+            KnownMatches: known is { PowerModePresent: true } && known.PowerMode == want));
     }
 
     partial void OnPowerSavingOnChanged(bool value)
@@ -428,11 +471,13 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
 
     // ── Max Frame Rate (FPS cap) — reads/writes the SAME DRS setting the NVIDIA app uses ──
 
+    /// <summary>The FPS cap from what Systema knows about the driver: no driver call.</summary>
     private void LoadFpsCap()
     {
-        IsFpsCapAvailable = _nvapi.IsAvailable();
+        var known = NvidiaDriverState.Peek().Known;
+        IsFpsCapAvailable = known?.Available ?? false;
         if (!IsFpsCapAvailable) { FpsCapCurrentText = ""; return; }
-        int cur = _nvapi.GetMaxFrameRate();
+        int cur = known!.FpsCap;
         FpsCapInput = cur;                                  // reflect the REAL value (0 when off)
         _lastLoadedCap = cur;
         FpsCapCurrentText = cur > 0
@@ -441,11 +486,36 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
     }
 
     /// <summary>
-    /// Periodic/on-navigate refresh (IAutoRefreshable). Re-reads the live FPS cap so a change
-    /// made elsewhere — the Dashboard's "Cap FPS to monitor refresh rate" recommendation, or the
-    /// NVIDIA app itself — shows here immediately instead of only after an app restart. The NVAPI
-    /// read is done off the UI thread, and the editable box is only refilled when the user hasn't
-    /// typed a different value (so we never stomp a number they're in the middle of entering).
+    /// Reads the driver off the UI thread only when Core/NvidiaDriverRules.cs (read rules) says so
+    /// (you asked, nothing known yet, a new driver, NVIDIA's settings changed since), then shows it.
+    /// When nothing changed this costs a file time and a registry read, and never wakes the GPU.
+    /// The editable FPS box is only refilled when the user hasn't typed a different value.
+    /// </summary>
+    private async Task RefreshFromDriverAsync(bool userAsked = false)
+    {
+        if (!IsNvidiaPresent) return;
+        var before = NvidiaDriverState.Peek().Known;
+        var known  = await Task.Run(() => NvidiaDriverState.Get(userAsked));
+        if (!userAsked && ReferenceEquals(known, before)) return;   // nothing new to show
+
+        _loading = true;
+        try { LoadPowerModes(); }
+        finally { _loading = false; }
+
+        IsFpsCapAvailable = known.Available;
+        if (!known.Available) { FpsCapCurrentText = ""; return; }
+        if (FpsCapInput == _lastLoadedCap) FpsCapInput = known.FpsCap;   // user hasn't edited → keep in sync
+        _lastLoadedCap = known.FpsCap;
+        FpsCapCurrentText = known.FpsCap > 0
+            ? $"Currently capped at {known.FpsCap} FPS"
+            : "Currently: Off (no frame limit)";
+    }
+
+    /// <summary>
+    /// Periodic/on-navigate refresh (IAutoRefreshable). A change made elsewhere (Home's "Cap FPS to
+    /// monitor refresh rate", or the NVIDIA app itself) shows here as soon as NVIDIA's settings files
+    /// change, without asking the driver on every tick the way it used to (every 1 to 5 seconds kept
+    /// a laptop's NVIDIA GPU awake the whole time this page was open).
     /// </summary>
     public async Task RefreshAsync()
     {
@@ -458,17 +528,9 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
             finally { _loading = false; }
         }
 
-        if (!IsFpsCapAvailable || _fpsRefreshing) return;
+        if (_fpsRefreshing) return;
         _fpsRefreshing = true;
-        try
-        {
-            int cur = await Task.Run(() => _nvapi.GetMaxFrameRate());
-            if (FpsCapInput == _lastLoadedCap) FpsCapInput = cur;   // user hasn't edited → keep in sync
-            _lastLoadedCap = cur;
-            FpsCapCurrentText = cur > 0
-                ? $"Currently capped at {cur} FPS"
-                : "Currently: Off (no frame limit)";
-        }
+        try { await RefreshFromDriverAsync(); }
         finally { _fpsRefreshing = false; }
     }
 
@@ -566,9 +628,9 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
         if (!NvidiaGpuService.IsNvencPresent()) return;
         if (!NvidiaGpuService.IsNvencEnabled()) return;   // already off, nothing to do
         var r = NvidiaGpuService.DisableNvenc();
-        _log.Info("NvidiaGpuViewModel",
-                  r.Success ? "Re-enforced NVENC disable after driver update."
-                            : $"NVENC re-enforce failed: {r.Message}");
+        // A failure means encoding stays on against the user's choice: a warning, not a quiet info line.
+        if (r.Success) _log.Info("NvidiaGpuViewModel", "Re-enforced NVENC disable after driver update.");
+        else           _log.Warn("NvidiaGpuViewModel", $"NVENC re-enforce failed: {r.Message}");
     }
 
     partial void OnNvencEnabledChanged(bool value)
@@ -579,8 +641,10 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
         if (r.Success)
         {
             _settings.NvencEncodingDisabled = !value;
-            NvencDetected = value ? "On" : "Off";
+            // What's really in effect: off is only "Off" once every layer holds.
+            NvencDetected = NvidiaGpuService.IsNvencEnabled() ? "On" : "Off";
             _log.Info("NvidiaGpuViewModel", $"NVENC encoding: enabled={value}");
+            if (!value) SayWhichAppsToRestart();
         }
         else
         {
@@ -590,6 +654,23 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
         }
     }
 
+    /// <summary>
+    /// After turning encoding off: apps that loaded NVIDIA's encoder before keep it until they
+    /// restart, so they're named on the page. Off the UI thread (it reads every app's loaded files).
+    /// </summary>
+    private async void SayWhichAppsToRestart()
+    {
+        try
+        {
+            string before = StatusMessage;
+            var apps = await Task.Run(NvidiaGpuService.AppsHoldingNvidiaEncoder);
+            string note = NvencWindowsEncoderRules.RestartNote(apps);
+            if (note.Length > 0 && StatusMessage == before) StatusMessage = $"{before} {note}";
+            if (apps.Count > 0) _log.Info("NvidiaGpuViewModel", $"Still holding NVIDIA's encoder until restarted: {string.Join(", ", apps)}");
+        }
+        catch (Exception ex) { _log.Warn("NvidiaGpuViewModel", $"Checking which apps hold NVIDIA's encoder failed: {ex.Message}"); }
+    }
+
     [RelayCommand]
     private void ResetNvenc()
     {
@@ -597,15 +678,10 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
         _loading = true;
         try
         {
-            if (!NvidiaGpuService.IsNvencEnabled())
-            {
-                var r = NvidiaGpuService.EnableNvenc();
-                StatusMessage = r.Success ? "NVIDIA video encoding restored to default." : r.Message;
-            }
-            else
-            {
-                StatusMessage = "NVIDIA video encoding is already at its default.";
-            }
+            // Every layer comes back (the encoder files and Windows' encoder lists), whatever the
+            // toggle showed: a partly-off state still needs the rest put back.
+            var r = NvidiaGpuService.EnableNvenc();
+            StatusMessage = r.Success ? "NVIDIA video encoding restored to default." : r.Message;
             _settings.NvencEncodingDisabled = null;
             NvencEnabled = true;
             NvencDetected = "On";
@@ -637,8 +713,11 @@ public partial class NvidiaGpuViewModel : ObservableObject, IDisposable, IAutoRe
 
     public void Dispose()
     {
-        _powerModeWatch?.Dispose();
-        _powerModeWatch = null;
+        if (_onNvidiaSettingsChanged != null)
+        {
+            NvidiaDriverState.UnwatchSettings(_onNvidiaSettingsChanged);
+            _onNvidiaSettingsChanged = null;
+        }
         if (_powerModeChanged != null)
         {
             Microsoft.Win32.SystemEvents.PowerModeChanged -= _powerModeChanged;

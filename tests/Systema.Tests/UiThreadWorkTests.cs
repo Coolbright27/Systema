@@ -23,7 +23,7 @@ public class UiThreadWorkTests
     [Theory]
     [InlineData("_thermal.DetectSupport()")]
     [InlineData("_intelGpu.DetectIntelAdapters()")]
-    [InlineData("_nvapi.GetMaxFrameRate()")]
+    [InlineData("NvidiaDriverState.Get()")]   // may read the driver (rarely): a worker thread too
     [InlineData("_nvidiaGpu.DetectNvidiaAdapters()")]
     public void HomeRecommendationChecks_RunOnAWorkerThread(string call)
     {

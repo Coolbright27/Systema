@@ -79,7 +79,7 @@ public static class SettingsSearchIndex
 
         // System Tweaks
         new("Tools", "CPU core efficiency", "core parking cpu heat cool quiet fan temperature"),
-        new("Tools", "Block preview updates", "windows update preview optional updates"),
+        new("Tools", "Block preview updates", "windows update preview optional updates latest insider hide"),
         new("Tools", "DNS switcher", "dns cloudflare google quad9 internet ipv4 ipv6 encrypted doh https"),
         new("Tools", "Disable NTFS last-access timestamps", "ntfs disk ssd timestamps"),
         new("Tools", "Disable suggestions & nags", "ads tips nags suggestions"),

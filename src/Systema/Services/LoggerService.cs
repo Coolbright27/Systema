@@ -771,6 +771,11 @@ public class LoggerService
                 @"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate");
             sb.AppendLine($"  WU ManagePreviewBuilds:             {wuKey?.GetValue("ManagePreviewBuilds", "not set (default)") ?? "not set (default)"}");
             sb.AppendLine($"  WU ManagePreviewBuildsPolicyValue:  {wuKey?.GetValue("ManagePreviewBuildsPolicyValue", "not set (default)") ?? "not set (default)"}");
+            sb.AppendLine($"  WU SetAllowOptionalContent:         {wuKey?.GetValue("SetAllowOptionalContent", "not set (default)") ?? "not set (default)"}");
+            sb.AppendLine($"  WU AllowOptionalContent:            {wuKey?.GetValue("AllowOptionalContent", "not set (default)") ?? "not set (default)"}");
+            using (var wuUx = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings"))
+                sb.AppendLine($"  WU latest-updates switch:           {wuUx?.GetValue("IsContinuousInnovationOptedIn", "not set (default)") ?? "not set (default)"}");
+            sb.AppendLine($"  Preview updates hidden by Systema:  {WindowsUpdateTweaksService.ReadHiddenList().Count}");
 
             // ── Telemetry policy ──
             using var telKey = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(

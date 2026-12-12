@@ -70,6 +70,8 @@ public class SettingsService
         nameof(DnsOriginals),             // each adapter's DNS from before Systema
         nameof(CoreEfficiencyOriginals),  // each power plan's processor values from before Core Efficiency
         nameof(PreviewBlockRestorePoint), // the restore point from before "Block preview updates"
+        nameof(PreviewUpdatesHidden),     // the preview updates "Block preview updates" hid (shown again when it's off)
+        nameof(NvencWindowsEncodersRemoved), // NVIDIA's entries in Windows' encoder lists (put back when encoding is on)
     };
 
     /// <summary>
@@ -162,6 +164,17 @@ public class SettingsService
     {
         get => ReadString(nameof(NvidiaPowerModeBattery), defaultValue: "") ?? "";
         set => WriteString(nameof(NvidiaPowerModeBattery), value);
+    }
+
+    /// <summary>
+    /// What Systema last read from, or wrote to, the NVIDIA driver (JSON, NvidiaDriverState), so it
+    /// doesn't wake the GPU to ask again until something changed (Core/NvidiaDriverRules.cs). A cache:
+    /// Reset clears it and the next look reads the driver once.
+    /// </summary>
+    public string NvidiaDriverKnown
+    {
+        get => ReadString(nameof(NvidiaDriverKnown), defaultValue: "") ?? "";
+        set => WriteString(nameof(NvidiaDriverKnown), value);
     }
 
     /// <summary>When true the user has manually chosen Xbox service state — auto-logic won't override.</summary>
@@ -527,6 +540,28 @@ public class SettingsService
     {
         get => ReadString(nameof(PreviewBlockRestorePoint), defaultValue: "") ?? "";
         set => WriteString(nameof(PreviewBlockRestorePoint), value);
+    }
+
+    /// <summary>
+    /// The preview updates "Block preview updates" hid in Windows Update (JSON: id, KB, title), noted
+    /// before each is hidden so turning the block off, or uninstalling, shows exactly those again and
+    /// never one hidden by anyone else. Kept through Reset.
+    /// </summary>
+    public string PreviewUpdatesHidden
+    {
+        get => ReadString(nameof(PreviewUpdatesHidden), defaultValue: "") ?? "";
+        set => WriteString(nameof(PreviewUpdatesHidden), value);
+    }
+
+    /// <summary>
+    /// NVIDIA's entries "NVIDIA encoding" off took out of Windows' video encoder lists (JSON: list,
+    /// id, name, values), saved exactly before each was removed so turning encoding on, or
+    /// uninstalling, puts them back as they were. Kept through Reset.
+    /// </summary>
+    public string NvencWindowsEncodersRemoved
+    {
+        get => ReadString(nameof(NvencWindowsEncodersRemoved), defaultValue: "") ?? "";
+        set => WriteString(nameof(NvencWindowsEncodersRemoved), value);
     }
 
     // ── Game Booster — per-session actions ────────────────────────────────────

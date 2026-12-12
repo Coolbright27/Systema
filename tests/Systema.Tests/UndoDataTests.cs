@@ -208,8 +208,13 @@ public class UndoDataTests
     [Fact]
     public void TurningNvencBackOnNeverOverwritesANewerDriverDll()
     {
+        // A driver update put a newer file back: the older renamed copy is removed, never moved back over it.
+        var d = Systema.Core.NvencDllRules.Decide(new Systema.Core.NvencDllFacts(TurningOff: false, ActiveExists: true, OffExists: true));
+        Assert.Equal(Systema.Core.NvencDllAction.RemoveOldCopy, d.Action);
+
         string nv = Read("Services", "NvidiaGpuService.cs");
-        string enable = Body(nv, "public static TweakResult EnableNvenc()");
-        Assert.Contains("File.Exists(active) ? DeleteStaleDll(off) : RenameDll(off, active)", enable);
+        Assert.Contains("ApplyNvenc(turningOff: false, out int done)", Body(nv, "public static TweakResult EnableNvenc()"));
+        Assert.Matches(new System.Text.RegularExpressions.Regex(@"NvencDllAction\.RemoveOldCopy\s+=> DeleteStaleDll\(off\)"),
+                       Body(nv, "private static TweakResult ApplyNvenc("));
     }
 }

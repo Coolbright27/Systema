@@ -106,6 +106,9 @@ public partial class ToolsViewModel : ObservableObject, IAutoRefreshable, IDispo
     /// <summary>The restore point kept from before blocking (WindowsUpdateTweaksService.KeptRestorePointText).</summary>
     [ObservableProperty, NotifyPropertyChangedFor(nameof(HasPreviewRestorePointNote))] private string _previewRestorePointNote = string.Empty;
     public bool HasPreviewRestorePointNote => PreviewRestorePointNote.Length > 0;
+    /// <summary>The preview updates the block hid in Windows Update (WindowsUpdateTweaksService.HiddenPreviewsText).</summary>
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(HasPreviewHiddenNote))] private string _previewHiddenNote = string.Empty;
+    public bool HasPreviewHiddenNote => PreviewHiddenNote.Length > 0;
 
     // ── Disable Suggestions / Nags (off by default, reinforced when on) ───────
     [ObservableProperty] private bool _disableSuggestions;
@@ -252,7 +255,8 @@ public partial class ToolsViewModel : ObservableObject, IAutoRefreshable, IDispo
                 _settings.BlockPreviewUpdatesEnabled, await Task.Run(() => _wuTweaks.IsPreviewUpdatesBlocked()),
                 IsPreviewUpdatesLoading, () => _wuTweaks.BlockPreviewUpdatesAsync(), () => _wuTweaks.IsPreviewUpdatesBlocked());
 
-            string keptPoint = await Task.Run(WindowsUpdateTweaksService.KeptRestorePointText);
+            string keptPoint  = await Task.Run(WindowsUpdateTweaksService.KeptRestorePointText);
+            string hiddenNote = await Task.Run(() => WindowsUpdateTweaksService.HiddenPreviewsText());
 
             bool ntfsLastAccessOff = await Task.Run(() => _stability.IsNtfsLastAccessDisabled());
 
@@ -308,6 +312,7 @@ public partial class ToolsViewModel : ObservableObject, IAutoRefreshable, IDispo
                     BlockPreviewUpdates   = preview.Live;
                     PreviewRepairNote     = preview.Note;
                     PreviewRestorePointNote = keptPoint;
+                    PreviewHiddenNote     = hiddenNote;
                     if (preview.FollowOn) _settings.BlockPreviewUpdatesEnabled = true;
 
                     // NTFS last-access: reflect actual fsutil state.
@@ -543,6 +548,8 @@ public partial class ToolsViewModel : ObservableObject, IAutoRefreshable, IDispo
             if (result.Success)
             {
                 _settings.BlockPreviewUpdatesEnabled = block;
+                // Turning it off shows the hidden updates again, so the note goes with them.
+                PreviewHiddenNote = await Task.Run(() => WindowsUpdateTweaksService.HiddenPreviewsText());
             }
             else
             {

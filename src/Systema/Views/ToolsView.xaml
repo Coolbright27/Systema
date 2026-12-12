@@ -89,11 +89,13 @@
                 <ctl:SettingsCard.Description>
                     <StackPanel>
                         <TextBlock Style="{StaticResource CardDescription}">
-                            Stops Windows receiving preview updates: the optional monthly previews and early
-                            feature rollouts, and Windows Insider builds. It uses Windows' own settings for this
-                            ("Enable optional updates" and "Manage preview builds", both off). Security, quality and
-                            feature updates still install as normal. Before changing anything, Systema makes a
-                            restore point and keeps it, and turning this off puts back exactly what you had.
+                            Stops Windows installing preview updates: the optional monthly previews and early
+                            feature rollouts, and Windows Insider builds. It works in layers: Windows is told not to
+                            receive optional updates or preview builds, "Get the latest updates as soon as they're
+                            available" is kept off, and any preview update waiting in Windows Update is hidden so it
+                            can't be installed by hand either. Security, quality and feature updates still install as
+                            normal. Before changing anything, Systema makes a restore point and keeps it, and turning
+                            this off puts back exactly what you had, hidden updates included.
                         </TextBlock>
                         <TextBlock Style="{StaticResource CardNote}"
                                    Text="While it's on, Windows Update says some settings are managed by your organization. That's how Windows shows these settings, not someone else controlling your PC."/>
@@ -118,6 +120,11 @@
                         <TextBlock Style="{StaticResource CardNote}"
                                    Text="{Binding PreviewRestorePointNote, Mode=OneWay}"
                                    Visibility="{Binding HasPreviewRestorePointNote, Converter={StaticResource BoolToVis}}"/>
+
+                        <!-- The preview updates the block hid in Windows Update (WindowsUpdateTweaksService.HiddenPreviewsText) -->
+                        <TextBlock Style="{StaticResource CardNote}"
+                                   Text="{Binding PreviewHiddenNote, Mode=OneWay}"
+                                   Visibility="{Binding HasPreviewHiddenNote, Converter={StaticResource BoolToVis}}"/>
 
                         <!-- A failed repair: why, and that Systema tries again (Core/TweakRepairRules.cs) -->
                         <TextBlock Style="{StaticResource CardNoteWarn}"
